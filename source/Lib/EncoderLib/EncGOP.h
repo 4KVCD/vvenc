@@ -328,12 +328,16 @@ private:
   // A random access point starts the fit over, but the pictures before it in output order that are coded after it
   // (its leading pictures) go on with the state from before it (xLostGrainStateOf). The costs the cut-offs are chosen
   // by are not started over: every picture adds its own in coding order, the older ones fading (xFitLostGrain).
+  // Nor is the grain the coded pictures' tiles hold, per component and 8-bit tile mean (FGAnalyzer::rememberTileGrain):
+  // it is the film's, whatever the scene and the random access period, and a picture whose pool tells too little of
+  // it, a scene's first picture above all, takes it from there.
   struct LostGrainStates
   {
     LostGrainState current;
     LostGrainState leading;                                  ///< of the pictures before the last random access point
     int            irapPoc = std::numeric_limits<int>::min();   ///< POC of the last random access point coded
     std::map<int, LostGrainCosts> cutoffCosts;               ///< per component
+    std::vector<LostGrainSpectrum> tileGrain[ MAX_NUM_COMP ];   ///< per 8-bit tile mean, of the pictures coded so far
   };
 
   // A film grain analysis mode (--fga 1, 2 or 3): its analyzer and the state of its film grain SEI signalling. --fga 1
@@ -399,9 +403,6 @@ public:
   void init               ( const VVEncCfg& encCfg, const GOPCfg* gopCfg, RateCtrl& rateCtrl, NoMallocThreadPool* threadPool, bool isPreAnalysis );
   void printOutSummary    ( const bool printMSEBasedSNR, const bool printSequenceMSE, const bool printHexPsnr );
   void getParameterSets   ( AccessUnitList& accessUnit );
-  // --fga 4 with FgaStacked: the lost-grain spectra (FGAnalyzer::lostGrainSpectra) of an input picture, whose planes
-  // continue below the picture with the decoded encode the grain is fitted to, kept in its shared picture data
-  void storeStackedLostGrainSpectra( const vvencYUVBuffer& yuvInBuf, PicShared& picShared ) const;
 
 protected:
   virtual void initPicture    ( Picture* pic );

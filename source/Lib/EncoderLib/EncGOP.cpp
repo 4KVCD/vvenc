@@ -200,6 +200,8 @@ void EncGOP::init( const VVEncCfg& encCfg, const GOPCfg* gopCfg, RateCtrl& rateC
   {
     // --fga 1: VTM's analysis with its bugs fixed; --fga 2: with the improvements beyond VTM; --fga 3: --fga 2 with the
     // auto-regressive grain model; --fga 4: all three without coding
+    // the analyses of a GOP: its key picture and the pictures FgaMaxTempDepth adds
+    const int fgaPicsPerGop = gopCfg->getNumFgaPicsPerGop();
     for( int fga = 1; fga <= 3; fga++ )
     {
       if( encCfg.m_fga != fga && encCfg.m_fga < 4 )
@@ -211,12 +213,10 @@ void EncGOP::init( const VVEncCfg& encCfg, const GOPCfg* gopCfg, RateCtrl& rateC
       mode.fga      = fga;
       mode.analyzer.init( m_pcEncCfg->m_PadSourceWidth, m_pcEncCfg->m_PadSourceHeight, m_pcEncCfg->m_internChromaFormat,
                           m_pcEncCfg->m_internalBitDepth, m_pcEncCfg->m_fg.m_fgcSEICompModelPresent, fga == 2, fga == 3 );
-      // one analysis every m_fgaInterval pictures of a GOP (automatic: the GOP size, its first picture only), which the
-      // configuration check makes a divisor of the GOP size
-      mode.analyzer.setAnalysisSpacing( encCfg.m_fgaInterval, encCfg.m_GOPSize );
+      mode.analyzer.setAnalysesPerGop( fgaPicsPerGop );
       mode.byStartPoc[ std::numeric_limits<int>::min() ] = FilmGrainParam( mode.analyzer, m_pcEncCfg->m_fgaStrength );   // no grain, until the first analysis measures it
     }
-    m_fgcParamSets = std::max<size_t>( 8, 2 * ( encCfg.m_GOPSize / encCfg.m_fgaInterval ) + 2 );
+    m_fgcParamSets = std::max<size_t>( 8, 2 * fgaPicsPerGop + 2 );
   }
 
   if( !m_pcEncCfg->m_poc0idr )
@@ -407,8 +407,10 @@ bool EncGOP::hasEnoughPictures( const PicList& picList ) const
   // of a later GOP has arrived; the list is in coding order, so its last picture has the highest GOP number. A GOP shorter
   // than GOPSize (the first one, when the intra period is not a multiple of the GOP size) then need not wait for
   // GOPSize + 1 pictures. With look-ahead, the GOP encoder gets its pictures in coding order from the pre-analysis
-  // encoder, so the size test alone decides.
-  if( m_isPreAnalysis || m_pcEncCfg->m_LookAhead )
+  // encoder, so the size test alone decides. It also decides in blocking mode (no frame parallel coding): there, once
+  // the output has started, every call must give an access unit, which only GOPSize + 1 queued pictures guarantee
+  // (after a short first GOP, the next GOP's first picture in coding order is still up to GOPSize pictures away).
+  if( m_isPreAnalysis || m_pcEncCfg->m_LookAhead || ! isNonBlocking() )
   {
     return false;
   }
@@ -808,6 +810,10 @@ void EncGOP::xEncodePicture( Picture* pic, EncPicture* picEncoder )
   // first pass temporal down-sampling; the film grain analysis without coding
   if( ( ( ! m_pcRateCtrl->rcIsFinalPass || m_isPreAnalysis ) && pic->gopEntry->m_skipFirstPass ) || m_pcEncCfg->m_fga == 4 )
   {
+    // FgaStacked: the decoded encode given with the picture is its reconstruction, measured where a real encode
+    // measures its own, at the end of the picture's coding (only there are the picture's scene cut marks and its
+    // links to the originals before it both final and held)
+    xStoreLostGrainSpectra( *pic );
     pic->isReconstructed = true;
     pic->isEncoded       = true;
     m_freePicEncoderList.push_back( picEncoder );
@@ -1437,6 +1443,8 @@ void EncGOP::xInitPPS(PPS &pps, const SPS &sps) const
     {
       bChromaDeltaQPEnabled = m_gopCfg->isChromaDeltaQPEnabled();
     }
+    // CuTreePicStrength keeps chroma from getting coarser by slice chroma QP offsets, see EncSlice::xInitSliceLambdaQP
+    bChromaDeltaQPEnabled |= m_pcEncCfg->m_cuTreePicScale > 0.0 && ( m_pcEncCfg->m_internChromaFormat != VVENC_CHROMA_400 );
   }
   pps.sliceChromaQpFlag                 = bChromaDeltaQPEnabled;
   pps.outputFlagPresent                 = false;
@@ -1739,10 +1747,10 @@ void EncGOP::xSetupPicAps( Picture* pic )
 
 // Pictures come here in coding order, but the analyses run in POC order: each adds to the statistics of the previous
 // ones, and the parameter sets apply in output order. So at a picture, every picture that MCTF prepared for the
-// analysis (one every m_fgaInterval pictures in a GOP, see GOPCfg::xSetFgaPictures) after the last analysed one, up to
-// this picture's POC, is analysed, in POC order. They are in picList then, as the pictures reach this stage in POC
-// order (with the look-ahead, which passes them on in coding order, only GOP starts are analysed: the configuration
-// check allows no other interval there).
+// analysis (the pictures up to the temporal layer FgaMaxTempDepth, see GOPCfg::xSetFgaLayer) after the last analysed
+// one, up to this picture's POC, is analysed, in POC order. They are in picList then, as the pictures reach this stage
+// in POC order (with the look-ahead, which passes them on in coding order, only GOP starts are analysed: the
+// configuration check allows no other depth than 0 there).
 // Their results are taken with this picture's access unit, the first of them written. Analyzing them here rather than
 // when their encoding starts keeps the choice of analyzed pictures, and the parameters each access unit signals,
 // independent of the parallel encoding order.
@@ -1897,9 +1905,11 @@ void EncGOP::xInitPicsInCodingOrder( const PicList& picList )
     // GOP QP adjustments
     if( (m_pcEncCfg->m_rateCap || m_pcEncCfg->m_GOPQPA || m_pcEncCfg->m_usePerceptQPA) && pic->gopEntry->m_isStartOfGop )
     {
-      // note: in case of rate cap, wait until the complete GOP is in the list and update-list is empty
+      // note: in case of rate cap, wait until the complete GOP is in the list and the pictures initialized before
+      // have all been counted (none waiting for encoding or in the update-list), as the cap's QP for this GOP
+      // comes from their bits
       if( !m_pcEncCfg->m_rateCap ||
-        ((pic->gopEntry->m_gopNum != picList.back()->gopEntry->m_gopNum || picList.back()->isFlush) && m_rcUpdateList.empty()) )
+        ((pic->gopEntry->m_gopNum != picList.back()->gopEntry->m_gopNum || picList.back()->isFlush) && m_rcUpdateList.empty() && m_gopEncListInput.empty()) )
       {
         xInitGopQpCascade( *pic, it, picList );
       }
@@ -2277,8 +2287,13 @@ void EncGOP::xInitGopQpCascade( Picture& keyPic, PicList::const_iterator picList
     const int intraP = Clip3(m_pcEncCfg->m_GOPSize, 4 * VVENC_MAX_GOP, m_pcEncCfg->m_IntraPeriod);
     const int visAct = std::max(uint16_t(spVisActTL0[CH_L] >> (12 - bDepth)), keyPic.picVA.visAct); // when vaY=0
     const double apa = sqrt((m_pcEncCfg->m_internalUsePerceptQPATempFiltISlice ? 32.0 : 16.0) * double(1 << (2 * bDepth - 10)) / sqrt(resRatio4K)); // average picture activity
-    const int auxOff = (m_pcEncCfg->hasBlockQpOffsets() && !keyPic.m_picShared->m_ctuBimQpOffset.empty() ? keyPic.m_picShared->m_picAuxQpOffset : 0) + dQP;
-    const int iFrmQP = std::min(MAX_QP, m_pcEncCfg->m_QP + m_pcEncCfg->m_intraQPOffset + auxOff + int(floor(m_pcEncCfg->m_QPFraction + 3.0 * log(visAct / apa) / log(2.0) + 0.5)));
+    // CuTreePicStrength: the model below is of an encode with the QP cascade at the configured QP, whose rate the
+    // coding QP is calibrated to match, so it takes that QP and the key picture's offset without the picture strength
+    // (the same two values without CuTreePicStrength)
+    const bool cuTreePicQPs = m_pcEncCfg->m_cuTreePicScale > 0.0;
+    const int keyPicOff = (cuTreePicQPs ? keyPic.m_picShared->m_picQpOffsetNoPicStrength : keyPic.m_picShared->m_picAuxQpOffset);
+    const int auxOff = (m_pcEncCfg->hasBlockQpOffsets() && !keyPic.m_picShared->m_ctuBimQpOffset.empty() ? keyPicOff : 0) + dQP;
+    const int iFrmQP = std::min(MAX_QP, m_pcEncCfg->m_configuredQP + m_pcEncCfg->m_intraQPOffset + auxOff + int(floor(m_pcEncCfg->m_QPFraction + 3.0 * log(visAct / apa) / log(2.0) + 0.5)));
     const int qp32BC = int(16384.0 + 7.21875 * pow((double)spVisActTL0[CH_L], 4.0 / 3.0) + 1.46875 * pow((double)spVisActTL0[CH_C], 4.0 / 3.0)) * (isHighRes ? 96 : 24); // TODO hlm
     const int iFrmBC = int(0.5 + qp32BC * pow(2.0, (32.0 - iFrmQP) * 11.0 / 64.0) * pow(resRatio4K, 2.0 / 3.0)); // * HD tuning
     const int  shift = (gopMotEstError < 32 ? 5 - (gopMotEstError >> 4) : 3);
@@ -3046,48 +3061,59 @@ bool EncGOP::xFilmGrainSeiNeeded( FgaMode& mode, const Slice& slice, const SeiFg
 }
 
 // The grain the coding of a picture lost, for its film grain SEI: per component, the summed power per band of periods of
-// the original's smoothest 64x64 tiles, of the reconstruction and of their difference, per 8-bit tile mean (the intensity
-// intervals are known only when the SEI is written). Runs when the picture is finished, before its reconstruction can be released; only where
-// xScaleToLostGrain uses them (xFitsLostGrain). The last mode's analyzer measures them: with --fga 4 the modes are
-// 1, 2 and 3, and only the improved ones (2 and 3) build the lost-grain tables.
+// the difference between the original's smoothest 64x64 tiles and the reconstruction, and the sum of its squares, per
+// 8-bit tile mean (the intensity intervals are known only when the SEI is written). Runs when the picture is finished, before its reconstruction can be released; only where
+// xScaleToLostGrain uses them (xFitsLostGrain).
+// Beside it, the grain those tiles hold, from the original of the picture before it in output order (the link QPA
+// reads too, PreProcess::xLinkPrevQpaBufs, held until the picture is encoded): of the two neighbours it is the one
+// that is always there. The next one may belong to a group of pictures that has not arrived, or be coded already
+// with its source lent to new input (xReleasePictures). Not across a scene cut, where the difference is of two
+// scenes, and not for the first picture, which is linked to itself. The original two before it, by the same link,
+// tells where the one before it repeats part of its grain (FGAnalyzer::lostGrainSpectra): only where both are of the
+// picture's scene, so not for the picture after a scene cut either (every picture carries the latest cut before it).
+// The last mode's analyzer measures them: with --fga 4 the modes are 1, 2 and 3, and only the improved ones (2 and 3)
+// build the lost-grain tables.
+// --fga 4 with FgaStacked codes nothing; it fits --fga 2's and 3's SEIs to the grain an encode made elsewhere lost. That
+// encode's decoded picture, kept from the input (PicShared::keepStackedEncode), stands for the reconstruction here, and
+// is freed. Everything else is the real encode's: the same originals, links and scene cuts, read at this stage too. So
+// with that encode's reconstruction below the source the spectra, and the fit, are the real encode's. The one
+// difference is in the rows and columns VVenC pads a source to (a size that is no multiple of 8), which a decoded
+// picture does not have: they repeat its last row and column, as the original's do, where the real encode has what it
+// coded there. It shows only where a 64x64 tile reaches into them (FGAnalyzer::lostGrainSpectra lays whole tiles from
+// the top left corner, so only when the padding completes a tile).
 void EncGOP::xStoreLostGrainSpectra( Picture& pic ) const
 {
   if( !xFitsLostGrain() )
   {
     return;
   }
+  const bool  startsScene   = pic.m_picShared->fgaSceneCut();
+  const bool  secondOfScene = pic.m_picShared->fgaLastSceneCutPoc() == pic.poc - 1;
+  PelStorage& stackedEncode = pic.m_picShared->getFgaStackedBuf();
   for( int c = 0; c < getNumberValidComponents( pic.chromaFormat ); c++ )
   {
-    const ComponentID compId = ComponentID( c );
-    m_fgaModes.back()->analyzer.lostGrainSpectra( pic.getOrigBuf( compId ), pic.getRecoBuf( compId ),
-                                                  m_pcEncCfg->m_internalBitDepth[ toChannelType( compId ) ], pic.lostGrainSpectra[ c ] );
+    const ComponentID compId   = ComponentID( c );
+    const CPelBuf     org      = pic.getOrigBuf( compId );
+    const CPelBuf     rec      = m_pcEncCfg->m_fgaStacked ? CPelBuf( stackedEncode.getBuf( compId ) ) : CPelBuf( pic.getRecoBuf( compId ) );
+    const CPelBuf     linked   = pic.getOrigBufPrev( compId, PREV_FRAME_1 );
+    const CPelBuf     prevOrg  = startsScene || linked.buf == org.buf ? CPelBuf() : linked;
+    const CPelBuf     prevOrg2 = !prevOrg.buf || secondOfScene ? CPelBuf() : pic.getOrigBufPrev( compId, PREV_FRAME_2 );
+    m_fgaModes.back()->analyzer.lostGrainSpectra( org, rec, prevOrg, prevOrg2, m_pcEncCfg->m_internalBitDepth[ toChannelType( compId ) ],
+                                                  isLuma( compId ), pic.lostGrainSpectra[ c ] );
   }
-}
-
-// --fga 4 with FgaStacked codes nothing; it fits --fga 2's and 3's SEIs to the grain an encode made elsewhere lost, whose
-// decoded pictures come with the source pictures: each input plane continues below the picture with the encode's.
-// Computed on input, over the source's size (an encode of a size VVenC pads, not a multiple of 8, would also have its
-// padded rows measured in a real encode where they complete a 16x16 block). The real encode's spectra are those of the
-// same pictures, so with that encode's reconstruction below the source the fit is the real encode's.
-void EncGOP::storeStackedLostGrainSpectra( const vvencYUVBuffer& yuvInBuf, PicShared& picShared ) const
-{
-  for( int c = 0; c < getNumberValidComponents( m_pcEncCfg->m_internChromaFormat ); c++ )
+  if( m_pcEncCfg->m_fgaStacked )
   {
-    const ComponentID   compId = ComponentID( c );
-    const vvencYUVPlane& plane = yuvInBuf.planes[ c ];
-    const CPelBuf org( plane.ptr, plane.stride, plane.width, plane.height );
-    const CPelBuf rec( plane.ptr + (ptrdiff_t) plane.height * plane.stride, plane.stride, plane.width, plane.height );
-    m_fgaModes.back()->analyzer.lostGrainSpectra( org, rec, m_pcEncCfg->m_internalBitDepth[ toChannelType( compId ) ],
-                                                  picShared.fgaLostGrainSpectra()[ c ] );
+    stackedEncode.destroy();   // a whole picture of samples: not held longer than needed
   }
 }
 
 // The film grain SEIs are fitted to the grain the coding lost: with the improved analysis (--fga 2 and 3), in the final
-// pass, when the SEI is written with the pictures (not as one SEI for the whole sequence). Not with --fga 4, which codes
-// nothing, so no picture has a reconstruction (with FgaStacked it fits to the encode given, xWriteFilmGrainSegments).
+// pass, when the SEI is written with the pictures (not as one SEI for the whole sequence). Of --fga 4, which codes
+// nothing, only with FgaStacked (fga 4 only), which fits them to the encode given (xWriteFilmGrainSegments).
 bool EncGOP::xFitsLostGrain() const
 {
-  return ( m_pcEncCfg->m_fga == 2 || m_pcEncCfg->m_fga == 3 ) && m_pcEncCfg->m_fg.m_fgcSEIEnabled && !m_pcEncCfg->m_fg.m_fgcSEIPerPictureSEI
+  const bool hasCodedPictures = m_pcEncCfg->m_fga == 2 || m_pcEncCfg->m_fga == 3 || m_pcEncCfg->m_fgaStacked;
+  return hasCodedPictures && m_pcEncCfg->m_fg.m_fgcSEIEnabled && !m_pcEncCfg->m_fg.m_fgcSEIPerPictureSEI
          && m_pcRateCtrl->rcIsFinalPass && !m_isPreAnalysis;
 }
 
@@ -3244,6 +3270,8 @@ static std::vector<LostGrainSpectrum> lostGrainIntervalSums( const std::vector<L
 // are those of the source's grain). Per component: the summed spectra of each interval over the picture's pool
 // (xLostGrainPool), over the pool's near pictures (LOST_GRAIN_POOL_SPAN) and of each of its pictures that is fitted
 // alone (xLostGrainFittedAlone), then xFitLostGrain or xFitLostGrainAr, on the picture's state (xLostGrainStateOf).
+// None of them is fitted to more than the grain the interval's tiles hold (FGAnalyzer::tileGrain), which the pool's
+// standing tiles tell, or else those of the pictures coded before (LostGrainStates::tileGrain).
 void EncGOP::xScaleToLostGrain( LostGrainStates& states, const Picture& pic, const Slice& slice, SeiFgc& sei ) const
 {
   LostGrainState& state = xLostGrainStateOf( states, pic, slice );
@@ -3279,17 +3307,14 @@ void EncGOP::xScaleToLostGrain( LostGrainStates& states, const Picture& pic, con
     const int  n         = cm.numIntensityIntervals;
     const bool chroma420 = c != COMP_Y && pic.chromaFormat == CHROMA_420;
     // the intervals' sums of all pictures of the pool, of the near ones and of each picture that is fitted alone, reduced
-    // to the grain power the coding lost per band (of a single picture: the most its tiles say it lost)
+    // to the grain power the coding lost per band (of a single picture: the most its tiles say it lost), each at most
+    // the grain the pool's tiles hold, which the pictures coded before tell where the pool's do not
     std::vector<LostGrainSpectrum> poolSums( n ), nearSums( n );
-    std::vector<std::vector<FGAnalyzer::LostGrainPower>> picturePower;   // [ picture fitted alone ][ interval ]
+    std::vector<std::vector<LostGrainSpectrum>> aloneSums;   // [ picture fitted alone ][ interval ]
     for( size_t p = 0; p < pool.size(); p++ )
     {
-      const std::vector<LostGrainSpectrum> sums   = lostGrainIntervalSums( pool[ p ]->spectra[ c ], cm );
-      const bool                           isNear = std::abs( pool[ p ]->poc - pic.poc ) <= LOST_GRAIN_POOL_SPAN;
-      if( fittedAlone[ p ] )
-      {
-        picturePower.emplace_back();
-      }
+      std::vector<LostGrainSpectrum> sums   = lostGrainIntervalSums( pool[ p ]->spectra[ c ], cm );
+      const bool                     isNear = std::abs( pool[ p ]->poc - pic.poc ) <= LOST_GRAIN_POOL_SPAN;
       for( int i = 0; i < n; i++ )
       {
         poolSums[ i ].add( sums[ i ] );
@@ -3297,19 +3322,26 @@ void EncGOP::xScaleToLostGrain( LostGrainStates& states, const Picture& pic, con
         {
           nearSums[ i ].add( sums[ i ] );
         }
-        if( fittedAlone[ p ] )
-        {
-          picturePower.back().push_back( FGAnalyzer::lostGrainPowerAtMost( sums[ i ] ) );
-        }
+      }
+      if( fittedAlone[ p ] )
+      {
+        aloneSums.push_back( std::move( sums ) );
       }
     }
+    const std::vector<LostGrainSpectrum> earlier = lostGrainIntervalSums( states.tileGrain[ c ], cm );
     std::vector<FGAnalyzer::LostGrainPower> power( n ), nearPower( n );
     std::vector<FGAnalyzer::LostGrainBands> bands( n );
+    std::vector<std::vector<FGAnalyzer::LostGrainPower>> picturePower( aloneSums.size() );   // [ picture fitted alone ][ interval ]
     for( int i = 0; i < n; i++ )
     {
-      power[ i ]     = FGAnalyzer::lostGrainPower( poolSums[ i ] );
-      nearPower[ i ] = FGAnalyzer::lostGrainPower( nearSums[ i ] );
+      const FGAnalyzer::TileGrain grain = FGAnalyzer::tileGrain( poolSums[ i ], earlier[ i ] );
+      power[ i ]     = FGAnalyzer::lostGrainPower( poolSums[ i ], grain );
+      nearPower[ i ] = FGAnalyzer::lostGrainPower( nearSums[ i ], grain );
       bands[ i ]     = lostGrainBandsOf( *m_pcEncCfg, c == COMP_Y, chroma420, cm.intensityValues[ i ] );
+      for( size_t p = 0; p < aloneSums.size(); p++ )
+      {
+        picturePower[ p ].push_back( FGAnalyzer::lostGrainPowerAtMost( aloneSums[ p ][ i ], grain ) );
+      }
     }
     const ComponentID compId   = ComponentID( c );
     const int         bitDepth = m_pcEncCfg->m_internalBitDepth[ toChannelType( compId ) ];
@@ -3323,6 +3355,11 @@ void EncGOP::xScaleToLostGrain( LostGrainStates& states, const Picture& pic, con
                      bands, cm );
     }
     eraseOtherIntervals( state.fitted, c, slice.TLayer, cm );
+  }
+  // the grain the picture's tiles hold, for the pictures coded after it
+  for( int c = 0; c < getNumberValidComponents( pic.chromaFormat ); c++ )
+  {
+    FGAnalyzer::rememberTileGrain( state.pictures.back().spectra[ c ], states.tileGrain[ c ] );
   }
   if( sei.filmGrainModelId == 0 )   // the AR model's log2 scale factor is the unit of its filter too: its fit stays in range
   {
@@ -3750,7 +3787,7 @@ void EncGOP::xWriteLeadingSEIs( Picture& pic, AccessUnitList& accessUnit )
     }
 
     // With the improved analysis (--fga 2 and 3), every picture's message is scaled to the grain its coding lost, so every
-    // picture carries one. Not in --fga 4, which codes nothing.
+    // picture carries one. (--fga 4, which codes nothing, does not come here: xWriteFilmGrainSegments.)
     const bool scaled = xFitsLostGrain();
     for( auto& mode : m_fgaModes )
     {
@@ -3838,10 +3875,6 @@ void EncGOP::xWriteFilmGrainSegments( Picture& pic, AccessUnitList& accessUnit )
   }
   if( m_pcEncCfg->m_fgaStacked )
   {
-    for( int c = 0; c < MAX_NUM_COMP; c++ )
-    {
-      pic.lostGrainSpectra[ c ] = std::move( pic.m_picShared->fgaLostGrainSpectra()[ c ] );
-    }
     for( auto& mode : m_fgaModes )
     {
       if( mode->fga == 2 || mode->fga == 3 )
@@ -4070,9 +4103,13 @@ void EncGOP::xAddPSNRStats( const Picture* pic, CPelUnitBuf cPicD, AccessUnitLis
 
   if (m_isPreAnalysis || !m_pcRateCtrl->rcIsFinalPass)
   {
+    // CuTreePicStrength: the rate model pairs the bits with the picture's level, the QP and lambda before the CU
+    // tree's picture offset (EncSlice::xInitSliceLambdaQP); the offset is 0 without CuTreePicStrength
+    const int cuTreeQpOffset = pic->cuTreePicQpOffset;
+
     m_pcRateCtrl->addRCPassStats( slice->poc,
-                                  slice->sliceQp,
-                                  slice->getLambdas()[0],
+                                  slice->sliceQp - cuTreeQpOffset,
+                                  slice->getLambdas()[0] * pow( 2.0, -cuTreeQpOffset / 3.0 ),
                                   pic->picVA.visAct,
                                   uibits,
                                   dPSNR[COMP_Y],

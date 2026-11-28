@@ -336,8 +336,8 @@ int testLibParameterRanges()
   testParamList( "CuTreeLookAheadGOPs",                    vvencParams.m_cuTreeLookAheadGOPs,        vvencParams, { -1,1,2,3,4 } );
   testParamList( "CuTreeLookAheadGOPs",                    vvencParams.m_cuTreeLookAheadGOPs,        vvencParams, { -2,0,5 }, true );
 
-  // CU-tree picture QPs: only with the CU tree, random access and constant QP; each refused case is checked to be valid
-  // with the option off
+  // CU-tree picture QPs: only with the CU tree and random access; each refused case is checked to be valid with the
+  // option off. Valid with a target bitrate and with a maximum rate.
   const vvenc_config savedParams = vvencParams;
   const auto picStrength = VVENC_SET_CUTREE_PIC_STRENGTH( 2.0 );
   vvencParams.m_blockImportanceMapping = 1;
@@ -364,16 +364,11 @@ int testLibParameterRanges()
   vvencParams = savedParams;
   vvencParams.m_blockImportanceMapping = 1;
   vvencParams.m_RCMaxBitrate           = 2000000;
-  testParamList( "CuTreePicStrength",                      vvencParams.m_cuTreePicStrength,          vvencParams, { 0 } );
-  testParamList( "CuTreePicStrength",                      vvencParams.m_cuTreePicStrength,          vvencParams, { picStrength }, true );
+  testParamList( "CuTreePicStrength",                      vvencParams.m_cuTreePicStrength,          vvencParams, { 0, picStrength } );
   vvencParams = savedParams;
 
   testParamList( "InputBitDepth",                          vvencParams.m_inputBitDepth[0],           vvencParams, { 8,10 } );
   testParamList( "InputBitDepth",                          vvencParams.m_inputBitDepth[0],           vvencParams, { 0,1,7,9,11 }, true );
-
-  // film grain analysis interval: -1 (automatic) or 0 to 6 (the interval's log2; with the analysis on see checkFgaIntervalLog2)
-  testParamList( "FgaIntervalLog2",                        vvencParams.m_fgaIntervalLog2,            vvencParams, { -1,0,3,6 } );
-  testParamList( "FgaIntervalLog2",                        vvencParams.m_fgaIntervalLog2,            vvencParams, { -2,7 }, true );
 
   testParamList( "InternalBitDepth",                       vvencParams.m_internalBitDepth[0],        vvencParams, { 8,10 } );
   testParamList( "InternalBitDepth",                       vvencParams.m_internalBitDepth[0],        vvencParams, { 0,1,7,9,11 }, true );
@@ -417,26 +412,27 @@ int testLibParameterRanges()
   return 0;
 }
 
-// The film grain analysis interval with the analysis on: 1 << FgaIntervalLog2 must divide the GOP size, and with the
-// look-ahead of the one-pass rate control only -1 (automatic) or the GOP size pass. Each refused setting passes at -1
-// (the same GOP size and rate control), so the refusal comes from the interval.
-int checkFgaIntervalLog2()
+// The film grain analysis' max temporal depth with the analysis on: 0 (the default) to 6, and with the look-ahead of
+// the one-pass rate control only 0.
+int checkFgaMaxTempDepth()
 {
-  struct Case { int gopSize; int targetBitrate; int log2Interval; bool valid; };
-  const Case cases[] = { { 32, 0, -1, true }, { 32, 0, 0, true }, { 32, 0, 5, true }, { 32, 0, 6, false },
-                         { 16, 0, -1, true }, { 16, 0, 4, true }, { 16, 0, 5, false },
-                         { 16, 500000, -1, true }, { 16, 500000, 4, true }, { 16, 500000, 3, false } };
+  struct Case { int targetBitrate; int maxTempDepth; bool valid; };
+  const Case cases[] = { { 0, 0, true }, { 0, 6, true }, { 0, -1, false }, { 0, 7, false },
+                         { 500000, 0, true }, { 500000, 1, false } };
   vvencEncoder* enc = vvenc_encoder_create();
   int result = 0;
   for( const Case& t : cases )
   {
     vvenc_config c;
     vvenc_config_default( &c );
+    if( c.m_fgaMaxTempDepth != 0 )
+    {
+      result = -1;
+    }
     fillEncoderParameters( c, false );
     c.m_fga             = 2;
-    c.m_GOPSize         = t.gopSize;
     c.m_RCTargetBitrate = t.targetBitrate;   // with one pass (the default) the look-ahead is on
-    c.m_fgaIntervalLog2 = t.log2Interval;
+    c.m_fgaMaxTempDepth = t.maxTempDepth;
     if( ( 0 == vvenc_check_config( enc, &c ) ) != t.valid )
     {
       result = -1;
@@ -931,6 +927,61 @@ int checkSDKHdrChromaQpMappingTables()
   return 0;
 }
 
+template<size_t N>
+static void setQpVals( int* dst, const int (&vals)[N] )
+{
+  static_assert( N <= VVENC_MAX_QP_VALS_CHROMA, "too many QP vals" );
+  for( int i = 0; i < VVENC_MAX_QP_VALS_CHROMA; i++ )
+  {
+    dst[ i ] = i < (int)N ? vals[ i ] : 0;
+  }
+}
+
+static bool isIdentityAt( const vvencChromaQpMappingTableParams& t, int qp )
+{
+  return t.m_qpTableStartMinus26[ 0 ] == qp - 26 && t.m_numPtsInCQPTableMinus1[ 0 ] == 0
+      && t.m_deltaQpInValMinus1[ 0 ][ 0 ] == 0   && t.m_deltaQpOutVal[ 0 ][ 0 ] == 1;
+}
+
+int checkSDKChromaQpMappingLastPointOutOfRange()
+{
+  vvenc_config c;
+  vvenc_init_default( &c, 1920, 1080, 50, VVENC_RC_OFF, VVENC_AUTO_QP, vvencPresetMode::VVENC_MEDIUM );
+  setQpVals( c.m_qpInValsCb,  { 17, 64 } );
+  setQpVals( c.m_qpOutValsCb, { 17, 64 } );
+  if( vvenc_init_config_parameter( &c ) )
+  {
+    return -1;
+  }
+  return 0;
+}
+
+int checkSDKChromaQpMappingSinglePoint()
+{
+  vvenc_config c;
+  vvenc_init_default( &c, 1920, 1080, 50, VVENC_RC_OFF, VVENC_AUTO_QP, vvencPresetMode::VVENC_MEDIUM );
+  setQpVals( c.m_qpInValsCb,  { 30 } );
+  setQpVals( c.m_qpOutValsCb, { 30 } );
+  if( vvenc_init_config_parameter( &c ) )
+  {
+    return -1;
+  }
+  return isIdentityAt( c.m_chromaQpMappingTableParams, 30 ) ? 0 : -1;
+}
+
+int checkSDKChromaQpMappingLengthMismatch()
+{
+  vvenc_config c;
+  vvenc_init_default( &c, 1920, 1080, 50, VVENC_RC_OFF, VVENC_AUTO_QP, vvencPresetMode::VVENC_MEDIUM );
+  setQpVals( c.m_qpInValsCb,  { 17, 22, 34 } );
+  setQpVals( c.m_qpOutValsCb, { 17, 23 } );
+  if( vvenc_init_config_parameter( &c ) )
+  {
+    return -1;
+  }
+  return 0;
+}
+
 int checkSDKStringApiDefault()
 {
   vvenc_config c;
@@ -943,7 +994,7 @@ int checkSDKStringApiDefault()
   settings.push_back(std::make_tuple( VVENC_OPT_FRAMERATE,    "60") );
   settings.push_back(std::make_tuple( VVENC_OPT_FRAMESCALE,   "1") );
   settings.push_back(std::make_tuple( VVENC_OPT_FPS,          "60/1") );
-  settings.push_back(std::make_tuple( VVENC_OPT_TICKSPERSEC,  "900000") );
+  settings.push_back(std::make_tuple( VVENC_OPT_TICKSPERSEC,  "900000 ") ); // trailing whitespace is fine
   settings.push_back(std::make_tuple( VVENC_OPT_INPUTBITDEPTH,"10") );
   settings.push_back(std::make_tuple( VVENC_OPT_FRAMES,       "2") );
   settings.push_back(std::make_tuple( VVENC_OPT_PRESET,       "medium") );
@@ -1062,6 +1113,12 @@ int checkSDKStringApiInvalid()
   settings.push_back(std::make_tuple( VVENC_OPT_BITRATE,      "1;5M") );
   settings.push_back(std::make_tuple( VVENC_OPT_BITRATE,      "1m") );
   settings.push_back(std::make_tuple( VVENC_OPT_BITRATE,      "1K") );
+  // characters after a valid value: an error, not the leading value
+  settings.push_back(std::make_tuple( VVENC_OPT_BITRATE,      "1M5") );
+  settings.push_back(std::make_tuple( VVENC_OPT_INTRAPERIOD,  "32x") );
+  settings.push_back(std::make_tuple( VVENC_OPT_SIZE,         "176x144y") );
+  settings.push_back(std::make_tuple( VVENC_OPT_FPS,          "23.976") );
+  settings.push_back(std::make_tuple( "BIM",                  "1,CuTreePicStrength 2") ); // what --additional BIM=1,CuTreePicStrength=2 passes
 
   int ret=0;
 
@@ -1377,8 +1434,11 @@ int testLibCallingOrder()
 int testSDKDefaultBehaviour()
 {
   testfunc( "checkSDKDefaultBehaviourRC", &checkSDKDefaultBehaviourRC, false );
-  testfunc( "checkFgaIntervalLog2", &checkFgaIntervalLog2, false );
+  testfunc( "checkFgaMaxTempDepth", &checkFgaMaxTempDepth, false );
   testfunc( "checkSDKHdrChromaQpMappingTables", &checkSDKHdrChromaQpMappingTables, false );
+  testfunc( "checkSDKChromaQpMappingLastPointOutOfRange", &checkSDKChromaQpMappingLastPointOutOfRange, true  );
+  testfunc( "checkSDKChromaQpMappingSinglePoint",         &checkSDKChromaQpMappingSinglePoint,         false );
+  testfunc( "checkSDKChromaQpMappingLengthMismatch",      &checkSDKChromaQpMappingLengthMismatch,      true  );
   return 0;
 }
 

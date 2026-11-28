@@ -76,6 +76,7 @@ public:
   int              m_noiseFloorQp;   // CuTreePicStrength: lowest slice QP of a picture MCTF does not filter, -1: none
   bool             m_capIntraQp;      // CuTreePicStrength: an I picture at a change of content, see CuTree::xSetQpOffsets
   int              m_noiseFloorRaise; // at most this many QP up: the decrease the dependency model gave the picture
+  int              m_picQpOffsetNoPicStrength; // CuTreePicStrength: m_picAuxQpOffset without it, for the chroma QP (EncSlice::xInitSliceLambdaQP)
 
 private:
   PelStorage       m_origBuf;
@@ -90,9 +91,9 @@ private:
   bool             m_sceneCutStart = false;        // the picture starts a new scene (adaptive intra refresh mode 1)
   int              m_fgaLastSceneCutPoc = std::numeric_limits<int>::min();   // the latest scene cut before it
   bool             m_fgaShotRestart = false;       // the picture after a shot start: its analysis restarts the shot's statistics
-  // --fga 4 with FgaStacked: the spectra of the source and of the decoded encode given with it (EncGOP::
-  // storeStackedLostGrainSpectra), until its film grain SEIs are fitted
-  std::vector<LostGrainSpectrum> m_fgaLostGrainSpectra[ MAX_NUM_COMP ];
+  // --fga 4 with FgaStacked: the decoded encode given below the source picture (keepStackedEncode), until the final
+  // encoder has measured the grain it lost (EncGOP::xStoreLostGrainSpectra)
+  PelStorage       m_fgaStackedBuf;
   uint64_t         m_cts;
   int              m_maxFrames;
   int              m_poc;
@@ -120,6 +121,7 @@ public:
   , m_noiseFloorQp   ( -1 )
   , m_capIntraQp     ( false )
   , m_noiseFloorRaise( 0 )
+  , m_picQpOffsetNoPicStrength( 0 )
   , m_cts            ( 0 )
   , m_maxFrames      ( -1 )
   , m_poc            ( -1 )
@@ -153,7 +155,7 @@ public:
   bool&        sceneCutStart()         { return m_sceneCutStart; }
   int&         fgaLastSceneCutPoc()    { return m_fgaLastSceneCutPoc; }
   bool&        fgaShotRestart()        { return m_fgaShotRestart; }
-  std::vector<LostGrainSpectrum>* fgaLostGrainSpectra() { return m_fgaLostGrainSpectra; }
+  PelStorage&  getFgaStackedBuf()      { return m_fgaStackedBuf; }
   Size         getLumaSize()     const { return m_lumaSize; }
 
   // withSource false: the source buffer comes later, from createSource() or takeSourceFrom()
@@ -204,6 +206,7 @@ public:
     m_fgaFilteredBuf.destroy();
     m_fgaUsesFilteredBuf = false;
     m_fgaResidualBuf.destroy();
+    m_fgaStackedBuf.destroy();   // normally freed already by the final encoder
     m_fgaResidualWeight = 0;
     m_fgaSceneCut        = false;
     m_sceneCutStart      = false;
@@ -230,12 +233,36 @@ public:
     m_noiseFloorQp   = -1;
     m_capIntraQp     = false;
     m_noiseFloorRaise = 0;
+    m_picQpOffsetNoPicStrength = 0;
     std::fill_n( m_prevShared, NUM_QPA_PREV_FRAMES, nullptr );
     std::fill_n( m_minNoiseLevels, QPA_MAX_NOISE_LEVELS, 255u );
     m_gopEntry.setDefaultGOPEntry();
 #if VVENC_USE_UNSTABLE_API
     m_userData       = yuvInBuf->userData;
 #endif
+  }
+
+  // --fga 4 with FgaStacked: every plane of the input continues below the picture with a decoded encode of it. Keeps
+  // that encode's picture (after reuse(), which took the source) in the source's layout, at the internal bit depth and
+  // padded to the coded size as the source is (the padding repeats its last row and column), for the final encoder,
+  // which measures the grain the encode lost when the picture's turn comes and frees the copy
+  // (EncGOP::xStoreLostGrainSpectra). Not of lead and trail pictures, which never get there.
+  void keepStackedEncode( const vvencYUVBuffer& yuvInBuf )
+  {
+    if( isLeadTrail() )
+    {
+      return;
+    }
+    vvencYUVBuffer encode = yuvInBuf;
+    for( vvencYUVPlane& plane : encode.planes )
+    {
+      if( plane.ptr )
+      {
+        plane.ptr += (ptrdiff_t) plane.height * plane.stride;
+      }
+    }
+    m_fgaStackedBuf.create( m_chromaFormat, Area( Position(), m_lumaSize ) );
+    copyPadToPelUnitBuf( m_fgaStackedBuf, encode, m_chromaFormat );
   }
 
   void shareData( Picture* pic )

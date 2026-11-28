@@ -69,6 +69,9 @@ add_vvenc_test( compare_output-fast 30 NO_OUTPUT "${OUT_VVC};${OUTF_VVC}" ${CMAK
 
 # CU-tree picture QPs: the dependency model's picture offsets in place of the QP cascade.
 add_vvenc_test( vvencapp-fast_cutreepicstrength 30 OUT_VVC ""               vvencapp --preset fast -s 80x44 -r 15 -i ${TEST_YUV} -ip 32 -t 4 --additional "BIM=1 CuTreePicStrength=2" -o OUTPUT )
+# ... with a target bitrate: two passes, and one pass with look-ahead
+add_vvenc_test( vvencapp-fast_cutreepicstrength_rc2p 30 OUT_VVC ""          vvencapp --preset fast -s 80x44 -r 15 -i ${TEST_YUV} -ip 32 -t 4 --Bitrate=10000 --Passes=2 --additional "BIM=1 CuTreePicStrength=2" -o OUTPUT )
+add_vvenc_test( vvencapp-fast_cutreepicstrength_rc1p 30 OUT_VVC ""          vvencapp --preset fast -s 80x44 -r 15 -i ${TEST_YUV} -ip 32 -t 4 --Bitrate=10000 --Passes=1 --additional "BIM=1 CuTreePicStrength=2" -o OUTPUT )
 
 add_vvenc_test( vvencapp-medium       30 OUT_VVC   ""                       vvencapp --preset medium -s 80x44 -r 15 -i ${TEST_YUV} -ip 32 -f 5 --mtprofile 0 -o OUTPUT )
 add_vvenc_test( vvencFFapp-medium     30 OUTF_VVC  ""                       vvencFFapp -c ${CFG_DIR}/randomaccess_medium.cfg -c ${TEST_CFG} -i ${TEST_YUV} -f 5 --Threads=-1 -b OUTPUT )
@@ -92,9 +95,9 @@ add_vvenc_test( vvencapp-faster_fga_strength 30 OUT_VVC ""                  vven
 add_vvenc_test( vvencapp-medium_fga2_small 30 OUT_VVC  ""                     vvencapp --preset medium --fga 2 -s 24x44 -r 15 -i ${TEST_YUV} -ip 32 -f 9 --mtprofile 0 -o OUTPUT )
 add_vvenc_test( vvencapp-faster_fga2_strength 30 OUT_VVC ""                 vvencapp --preset faster --fga 2 --fgastrength 1.5 -s 80x44 -r 15 -i ${TEST_YUV} -ip 8 -t 4 -o OUTPUT )
 add_vvenc_test( vvencapp-faster_fga3 30 OUT_VVC ""                          vvencapp --preset faster --fga 3 -s 80x44 -r 15 -i ${TEST_YUV} -ip 8 -t 4 -o OUTPUT )
-# several film grain analyses per GOP (every 4th picture at intra period 32, some of them not filtered by MCTF), in POC
-# order across the thread pool
-add_vvenc_test( vvencapp-faster_fga2_interval 30 OUT_VVC ""                vvencapp --preset faster --fga 2 --fgaintervallog2 2 -s 80x44 -r 15 -i ${TEST_YUV} -ip 32 -t 4 -o OUTPUT )
+# several film grain analyses per GOP (temporal layers 0 to 3: every 4th picture at GOP size 32, some of them not
+# filtered by MCTF), in POC order across the thread pool
+add_vvenc_test( vvencapp-faster_fga2_tempdepth 30 OUT_VVC ""               vvencapp --preset faster --fga 2 --fgamaxtempdepth 3 -s 80x44 -r 15 -i ${TEST_YUV} -ip 32 -t 4 -o OUTPUT )
 
 # Adaptive intra refresh: mode 1 with its look-ahead, cut detection and cost tests, in stage parallel processing (the
 # 15 pictures fit into the look-ahead, so the flush lays out every GOP); mode 2, the cost test of the STA's I pictures.

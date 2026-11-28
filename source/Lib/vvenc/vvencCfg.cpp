@@ -708,7 +708,7 @@ VVENC_DECL void vvenc_config_default(vvenc_config *c )
 
   c->m_fga                                     = 0;
   c->m_fgaStacked                              = false;
-  c->m_fgaIntervalLog2                         = -1;
+  c->m_fgaMaxTempDepth                         = 0;
   c->m_fgaStrengthVal                          = VVENC_SET_FGA_STRENGTH(1.0);
 
   c->m_cuTreeLookAheadGOPs = -1;
@@ -1344,26 +1344,31 @@ VVENC_DECL bool vvenc_init_config_parameter( vvenc_config *c )
   std::vector<int> qpOutValsCr= vvenc_getQpValsAsVec( c->m_qpOutValsCr );
   std::vector<int> qpOutValsCbCr= vvenc_getQpValsAsVec( c->m_qpOutValsCbCr );
 
+  // a single point means identity: expand it to (qp, qp), (qp + 1, qp + 1)
+  if( qpInValsCb.size() == 1 )   { qpInValsCb.push_back( qpInValsCb[0] + 1 );     qpOutValsCb.push_back( qpOutValsCb[0] + 1 ); }
+  if( qpInValsCr.size() == 1 )   { qpInValsCr.push_back( qpInValsCr[0] + 1 );     qpOutValsCr.push_back( qpOutValsCr[0] + 1 ); }
+  if( qpInValsCbCr.size() == 1 ) { qpInValsCbCr.push_back( qpInValsCbCr[0] + 1 ); qpOutValsCbCr.push_back( qpOutValsCbCr[0] + 1 ); }
+
   c->m_chromaQpMappingTableParams.m_numQpTables = c->m_chromaQpMappingTableParams.m_sameCQPTableForAllChromaFlag? 1 : (c->m_JointCbCrMode ? 3 : 2);
-  c->m_chromaQpMappingTableParams.m_numPtsInCQPTableMinus1[0] = (qpOutValsCb.size() > 1) ? (int)qpOutValsCb.size() - 2 : 0;
-  c->m_chromaQpMappingTableParams.m_qpTableStartMinus26[0] = (qpOutValsCb.size() > 1) ? -26 + qpInValsCb[0] : 0;
-  for ( size_t i = 0; i < qpInValsCb.size() - 1; i++)
+  c->m_chromaQpMappingTableParams.m_numPtsInCQPTableMinus1[0] = (int)qpOutValsCb.size() - 2;
+  c->m_chromaQpMappingTableParams.m_qpTableStartMinus26[0] = -26 + qpInValsCb[0];
+  for ( size_t i = 0; i < std::min( qpInValsCb.size(), qpOutValsCb.size() ) - 1; i++)
   {
     c->m_chromaQpMappingTableParams.m_deltaQpInValMinus1[0][i] = qpInValsCb[i + 1] - qpInValsCb[i] - 1;
     c->m_chromaQpMappingTableParams.m_deltaQpOutVal[0][i] = qpOutValsCb[i + 1] - qpOutValsCb[i];
   }
   if (!c->m_chromaQpMappingTableParams.m_sameCQPTableForAllChromaFlag)
   {
-    c->m_chromaQpMappingTableParams.m_numPtsInCQPTableMinus1[1] = (qpOutValsCr.size() > 1) ? (int)qpOutValsCr.size() - 2 : 0;
-    c->m_chromaQpMappingTableParams.m_qpTableStartMinus26[1] = (qpOutValsCr.size() > 1) ? -26 + qpInValsCr[0] : 0;
-    for (size_t i = 0; i < qpInValsCr.size() - 1; i++)
+    c->m_chromaQpMappingTableParams.m_numPtsInCQPTableMinus1[1] = (int)qpOutValsCr.size() - 2;
+    c->m_chromaQpMappingTableParams.m_qpTableStartMinus26[1] = -26 + qpInValsCr[0];
+    for (size_t i = 0; i < std::min( qpInValsCr.size(), qpOutValsCr.size() ) - 1; i++)
     {
       c->m_chromaQpMappingTableParams.m_deltaQpInValMinus1[1][i] = qpInValsCr[i + 1] - qpInValsCr[i] - 1;
       c->m_chromaQpMappingTableParams.m_deltaQpOutVal[1][i] = qpOutValsCr[i + 1] - qpOutValsCr[i];
     }
-    c->m_chromaQpMappingTableParams.m_numPtsInCQPTableMinus1[2] = (qpOutValsCbCr.size() > 1) ? (int)qpOutValsCbCr.size() - 2 : 0;
-    c->m_chromaQpMappingTableParams.m_qpTableStartMinus26[2] = (qpOutValsCbCr.size() > 1) ? -26 + qpInValsCbCr[0] : 0;
-    for (size_t i = 0; i < qpInValsCbCr.size() - 1; i++)
+    c->m_chromaQpMappingTableParams.m_numPtsInCQPTableMinus1[2] = (int)qpOutValsCbCr.size() - 2;
+    c->m_chromaQpMappingTableParams.m_qpTableStartMinus26[2] = -26 + qpInValsCbCr[0];
+    for (size_t i = 0; i < std::min( qpInValsCbCr.size(), qpOutValsCbCr.size() ) - 1; i++)
     {
       c->m_chromaQpMappingTableParams.m_deltaQpInValMinus1[2][i] = qpInValsCbCr[i + 1] - qpInValsCbCr[i] - 1;
       c->m_chromaQpMappingTableParams.m_deltaQpOutVal[2][i] = qpOutValsCbCr[i + 1] - qpOutValsCbCr[i];
@@ -1880,20 +1885,14 @@ VVENC_DECL bool vvenc_init_config_parameter( vvenc_config *c )
   }
 
   vvenc_confirmParameter( c, c->m_fga < 0 || c->m_fga > 4, "Film grain analysis (fga) must be 0, 1, 2, 3 or 4!");
-  vvenc_confirmParameter( c, c->m_fgaIntervalLog2 < -1 || c->m_fgaIntervalLog2 > 6, "Film grain analysis interval (FgaIntervalLog2) must be -1 (automatic) or 0 to 6!");
+  vvenc_confirmParameter( c, c->m_fgaMaxTempDepth < 0 || c->m_fgaMaxTempDepth >= VVENC_MAX_TLAYER, "Film grain analysis max temporal depth (FgaMaxTempDepth) must be 0 to 6!");
   if (c->m_fga)
   {
     vvenc_confirmParameter( c, !c->m_vvencMCTF.MCTF, "Film grain analysis cannot be enabled when MCTF is disabled!");
     vvenc_confirmParameter( c, c->m_IntraPeriod <=1, "Film grain analysis cannot be enabled when intra period is less than two!");
-    if( c->m_fgaIntervalLog2 >= 0 && c->m_fgaIntervalLog2 <= 6 )
-    {
-      // The analysed pictures are the multiples of the interval by their position in the GOP, so the interval divides
-      // the GOP size. With the look-ahead of the one-pass rate control the pictures reach the final stage in coding
-      // order, so they cannot be analysed in POC order before their access units: only the GOP's first picture then.
-      const int interval = 1 << c->m_fgaIntervalLog2;
-      vvenc_confirmParameter( c, c->m_GOPSize % interval != 0, "Film grain analysis interval (1 << FgaIntervalLog2) must divide the GOP size!");
-      vvenc_confirmParameter( c, c->m_LookAhead && interval != c->m_GOPSize, "Film grain analysis interval (FgaIntervalLog2) must be -1 (automatic) or the GOP size with the look-ahead!");
-    }
+    // With the look-ahead of the one-pass rate control the pictures reach the final stage in coding order, so they
+    // cannot be analysed in POC order before their access units: only the key pictures then.
+    vvenc_confirmParameter( c, c->m_LookAhead && c->m_fgaMaxTempDepth > 0, "Film grain analysis max temporal depth (FgaMaxTempDepth) must be 0 with the look-ahead!");
   }
   vvenc_confirmParameter( c, c->m_fgaStacked && c->m_fga != 4, "FgaStacked needs film grain analysis without coding (fga 4)!" );
   if( c->m_fga == 4 )
@@ -2047,7 +2046,7 @@ static bool checkCfgParameter( vvenc_config *c )
 
   vvenc_confirmParameter( c,c->m_chromaQpMappingTableParams.m_qpTableStartMinus26[0] < -26 - qpBdOffsetC || c->m_chromaQpMappingTableParams.m_qpTableStartMinus26[0] > 36, "qpTableStartMinus26[0] is out of valid range of -26 -qpBdOffsetC to 36, inclusive.");
   vvenc_confirmParameter( c,c->m_qpInValsCb[0] != c->m_qpOutValsCb[0], "First qpInValCb value should be equal to first qpOutValCb value");
-  for (int i = 0; i < vvenc_getQpValsSize(c->m_qpInValsCb) - 1; i++)
+  for (int i = 0; i < vvenc_getQpValsSize(c->m_qpInValsCb); i++)
   {
     vvenc_confirmParameter( c,c->m_qpInValsCb[i]  < -qpBdOffsetC || c->m_qpInValsCb[i] > vvenc::MAX_QP, "Some entries cfg_qpInValCb are out of valid range of -qpBdOffsetC to 63, inclusive.");
     vvenc_confirmParameter( c,c->m_qpOutValsCb[i] < -qpBdOffsetC || c->m_qpOutValsCb[i] > vvenc::MAX_QP, "Some entries cfg_qpOutValCb are out of valid range of -qpBdOffsetC to 63, inclusive.");
@@ -2056,14 +2055,14 @@ static bool checkCfgParameter( vvenc_config *c )
   {
     vvenc_confirmParameter( c,c->m_chromaQpMappingTableParams.m_qpTableStartMinus26[1] < -26 - qpBdOffsetC || c->m_chromaQpMappingTableParams.m_qpTableStartMinus26[1] > 36, "qpTableStartMinus26[1] is out of valid range of -26 -qpBdOffsetC to 36, inclusive.");
     vvenc_confirmParameter( c,c->m_qpInValsCr[0] != c->m_qpOutValsCr[0], "First qpInValCr value should be equal to first qpOutValCr value");
-    for (int i = 0; i < vvenc_getQpValsSize(c->m_qpInValsCr) - 1; i++)
+    for (int i = 0; i < vvenc_getQpValsSize(c->m_qpInValsCr); i++)
     {
       vvenc_confirmParameter( c,c->m_qpInValsCr[i] < -qpBdOffsetC || c->m_qpInValsCr[i] > vvenc::MAX_QP, "Some entries cfg_qpInValCr are out of valid range of -qpBdOffsetC to 63, inclusive.");
       vvenc_confirmParameter( c,c->m_qpOutValsCr[i] < -qpBdOffsetC || c->m_qpOutValsCr[i] > vvenc::MAX_QP, "Some entries cfg_qpOutValCr are out of valid range of -qpBdOffsetC to 63, inclusive.");
     }
     vvenc_confirmParameter( c,c->m_chromaQpMappingTableParams.m_qpTableStartMinus26[2] < -26 - qpBdOffsetC || c->m_chromaQpMappingTableParams.m_qpTableStartMinus26[2] > 36, "qpTableStartMinus26[2] is out of valid range of -26 -qpBdOffsetC to 36, inclusive.");
     vvenc_confirmParameter( c,c->m_qpInValsCbCr[0] != c->m_qpOutValsCbCr[0], "First qpInValCbCr value should be equal to first qpOutValCbCr value");
-    for (int i = 0; i < vvenc_getQpValsSize(c->m_qpInValsCbCr) - 1; i++)
+    for (int i = 0; i < vvenc_getQpValsSize(c->m_qpInValsCbCr); i++)
     {
       vvenc_confirmParameter( c,c->m_qpInValsCbCr[i]  < -qpBdOffsetC || c->m_qpInValsCbCr[i] > vvenc::MAX_QP, "Some entries cfg_qpInValCbCr are out of valid range of -qpBdOffsetC to 63, inclusive.");
       vvenc_confirmParameter( c,c->m_qpOutValsCbCr[i] < -qpBdOffsetC || c->m_qpOutValsCbCr[i] > vvenc::MAX_QP, "Some entries cfg_qpOutValCbCr are out of valid range of -qpBdOffsetC to 63, inclusive.");
@@ -2269,8 +2268,6 @@ static bool checkCfgParameter( vvenc_config *c )
   vvenc_confirmParameter(c, c->m_cuTreeBlockSize != 16 && c->m_cuTreeBlockSize != 32,                            "CuTreeBlockSize must be 16, 32 or -1 (automatic)" );
   vvenc_confirmParameter(c, c->m_cuTreePicStrength > 0 && c->m_blockImportanceMapping != 1,                      "CuTreePicStrength needs the CU tree (BIM 1)" );
   vvenc_confirmParameter(c, c->m_cuTreePicStrength > 0 && ( c->m_IntraPeriod == 1 || ! c->m_picReordering ),   "CuTreePicStrength needs random access (picture reordering, not all intra)" );
-  vvenc_confirmParameter(c, c->m_cuTreePicStrength > 0 && c->m_RCTargetBitrate == 0 && c->m_RCMaxBitrate > 0 && c->m_RCMaxBitrate < INT32_MAX,
-                                                                                                                  "CuTreePicStrength is not available with a maximum rate without a target rate (capped CQF)" );
   vvenc_confirmParameter(c, c->m_cuTreeLookAheadGOPs < 1 || c->m_cuTreeLookAheadGOPs > 4,                        "CuTreeLookAheadGOPs must be 1 to 4 or -1 (automatic)" );
   vvenc_confirmParameter(c, c->m_usePerceptQPA && (c->m_maxDeltaQP < 0 || c->m_maxDeltaQP > vvenc::MAX_QP),             "MaxDeltaQP must be in range of 0 - 63" );
   vvenc_confirmParameter(c, c->m_usePerceptQPA && c->m_lumaLevelToDeltaQPEnabled == 1,                                  "LumaLevelToDeltaQPMode cannot be enabled when PerceptQPA is on" );
@@ -3447,10 +3444,7 @@ VVENC_DECL const char* vvenc_get_config_as_string( vvenc_config *c, vvencMsgLeve
     css << loglvl << "Film grain analysis                    : " << (int)c->m_fga << " (strength: " << c->m_fgaStrengthVal / 64.0;
     if( c->m_fga )
     {
-      css << ", interval: ";
-      if( c->m_fgaIntervalLog2 < 0 )       css << "auto";
-      else if( c->m_fgaIntervalLog2 <= 6 ) css << ( 1 << c->m_fgaIntervalLog2 );
-      else                                 css << "log2 " << (int)c->m_fgaIntervalLog2 << " (invalid)";
+      css << ", max temporal depth: " << (int)c->m_fgaMaxTempDepth;
     }
     css << ")\n";
   }
@@ -3539,7 +3533,9 @@ VVENC_DECL const char* vvenc_get_config_as_string( vvenc_config *c, vvencMsgLeve
     {
       css << "(CU-tree, strength " << c->m_cuTreeStrength / 32.0 << ", blocks " << (int)c->m_cuTreeBlockSize
           << ", look-ahead up to " << vvenc::getCuTreeLookAheadGops( *c ) << " GOP(s)";
-      if( c->m_cuTreePicStrength > 0 ) css << ", picture strength " << c->m_cuTreePicStrength / 32.0 << ", coded at QP " << vvenc::getCodingQp( *c );
+      if( c->m_cuTreePicStrength > 0 ) css << ", picture strength " << c->m_cuTreePicStrength / 32.0;
+      // with a target bitrate the rate control sets the QP
+      if( c->m_cuTreePicStrength > 0 && c->m_RCTargetBitrate == 0 ) css << ", coded at QP " << vvenc::getCodingQp( *c );
       css << ") ";
     }
     css << "PsyRD:" << c->m_psyRdStrengthVal / 64.0 << " ";

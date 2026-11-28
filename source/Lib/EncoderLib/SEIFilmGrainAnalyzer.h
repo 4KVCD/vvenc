@@ -125,11 +125,11 @@ public:
   // (--fga 1). arModel: the improved analysis with the auto-regressive grain model (--fga 3). See m_improved.
   void init( int width, int height, ChromaFormat chromaFormat, const int bitDepths[ MAX_NUM_CH ], const bool doAnalysis[ MAX_NUM_COMP ], bool improved, bool arModel = false );
 
-  // One analysis every spacing pictures in GOPs of gopSize pictures. The failed fits that end the grain
-  // (m_maxFailedFits, three per GOP) are scaled to the spacing, so that the grain ends after as many pictures as with
-  // one analysis per GOP. The data's ageing stays per analysis (ACCUMULATION_DECAY): it then follows a change of the
-  // grain faster, which measured better than keeping its span in pictures.
-  void setAnalysisSpacing( int spacing, int gopSize );
+  // The number of pictures analysed in a GOP (1: its key picture only). The failed fits that end the grain
+  // (m_maxFailedFits, three with one analysis per GOP) are scaled with it, so that the grain ends after as many
+  // pictures as with one analysis per GOP. The data's ageing stays per analysis (ACCUMULATION_DECAY): it then follows
+  // a change of the grain faster, which measured better than keeping its span in pictures.
+  void setAnalysesPerGop( int numAnalyses );
 
   // Analyses one picture: orig is the original, denoised its temporally filtered version (same size). residual is the
   // temporal residual of MCTF::fgaTemporalResidual, whose variance is residualWeight times the grain variance; without it
@@ -148,9 +148,13 @@ public:
   // The film grain SEI fitted to the grain the coding lost, as the eye sees it. lostGrainSpectra: for one component of
   // a coded picture, what the coding took from the original's smoothest 64x64 tiles (the 30 % with the least
   // roughness per level of tile means): the power of original minus reconstruction per band of periods and direction
-  // and per 8-bit tile mean, in ascending order (read by several threads at once: it changes no state). Empty before
-  // init() with the improved analysis.
-  void lostGrainSpectra( const CPelBuf& org, const CPelBuf& rec, int bitDepth, std::vector<LostGrainSpectrum>& spectra ) const;
+  // and per 8-bit tile mean, in ascending order (read by several threads at once: it changes no state). Beside it, the
+  // grain those of the tiles hold whose content stands still: half the power of the original minus prevOrg, the
+  // original of the picture before it in output order, raised by what prevOrg2, the one before that, tells of grain
+  // that prevOrg repeats (an empty buffer: there is none of its scene). luma: the component is luma, whose levels are
+  // of brightness. Empty before init() with the improved analysis.
+  void lostGrainSpectra( const CPelBuf& org, const CPelBuf& rec, const CPelBuf& prevOrg, const CPelBuf& prevOrg2, int bitDepth,
+                         bool luma, std::vector<LostGrainSpectrum>& spectra ) const;
   // An intensity interval's summed spectra reduced to the mean grain power per tile, in squared sample values, that
   // the coding took in each band of periods (50-25, 25-12.5, 12.5-6.25, 6.25-3.125 samples of the component, and
   // finer) and direction (once per interval: it does not depend on the cut-offs tried).
@@ -158,13 +162,24 @@ public:
   {
     static constexpr int BANDS      = 5;
     static constexpr int DIRECTIONS = 2;   // 0: the horizontal frequency is the higher one, 1: the vertical one
-    double lost[ BANDS ][ DIRECTIONS ] = {};   // the power of original minus reconstruction
+    double lost[ BANDS ][ DIRECTIONS ] = {};   // the power of original minus reconstruction, at most the tiles' grain
     int    tiles                       = 0;
   };
-  static LostGrainPower lostGrainPower( const LostGrainSpectrum& pooled );
-  // The most one picture's tiles of an interval say the coding took: their mean power per band and direction plus two
-  // standard errors of that mean, from how far the tiles' powers differ (LostGrainSpectrum::lostSquared).
-  static LostGrainPower lostGrainPowerAtMost( const LostGrainSpectrum& ofPicture );
+  // The grain an intensity interval's tiles hold, per band and direction like LostGrainPower: the mean of the pooled
+  // pictures' tiles that stand still (LostGrainSpectrum::temporal); where those are few, also of earlier, the tiles of
+  // the interval's brightness of the pictures coded before (kept by rememberTileGrain, which adds a picture's spectra
+  // to them), and with neither it is all the coding took.
+  struct TileGrain
+  {
+    double power[ LostGrainPower::BANDS ][ LostGrainPower::DIRECTIONS ] = {};
+  };
+  static TileGrain tileGrain( const LostGrainSpectrum& pooled, const LostGrainSpectrum& earlier );
+  static void      rememberTileGrain( const std::vector<LostGrainSpectrum>& ofPicture, std::vector<LostGrainSpectrum>& earlier );
+  static LostGrainPower lostGrainPower( const LostGrainSpectrum& pooled, const TileGrain& grain );
+  // The most one picture's tiles of an interval say the coding took of their grain: per band and direction the mean
+  // power plus two standard errors of that mean, from how far the tiles' powers differ (LostGrainSpectrum::lostSquared),
+  // at most the grain of the tiles of the picture's pool.
+  static LostGrainPower lostGrainPowerAtMost( const LostGrainSpectrum& ofPicture, const TileGrain& grain );
   // How the bands count in the fit of one intensity interval of a component.
   struct LostGrainBands
   {
@@ -203,7 +218,7 @@ public:
     double seenCostOfNone     = 0.0;    // the two costs of no grain at all
     double allBandsCostOfNone = 0.0;
   };
-  // The scaling factor (0 .. 127, the largest signalled) at the cut-offs of shape whose synthesized grain the eye sees
+  // The scaling factor (0 .. largestScale) at the cut-offs of shape whose synthesized grain the eye sees
   // closest to the lost grain: the least sum over the fitted bands and directions of the band's weight times the squared
   // difference of the amplitudes, synthesized grain beyond the lost grain counting four times; among the scaling factors
   // that leave every band within its tolerance (plus a small share of all the lost grain's power). The synthesized
@@ -271,7 +286,7 @@ private:
   // so a new scene hardly changes the estimate; halving the old data lets it follow the scene within a few analyses.
   static constexpr double ACCUMULATION_DECAY = 0.5;
   // After this many analyses in a row whose scaling function fit failed, a component's grain is no longer signalled
-  // (three GOPs, see setAnalysisSpacing).
+  // (three GOPs, see setAnalysesPerGop).
   int    m_maxFailedFits     = 3;
 
   // Squared DCT coefficients of the grain, summed over the blocks with one block mean.
@@ -382,10 +397,11 @@ private:
   void limitCutoffConsecutive( ComponentID compId );
   int  limitCutoffPairs      ( std::vector<CutoffPair>& pairs, int maxUnique ) const;
 
+  void initLostGrainTables   ();
+
   // Tables of the fit to the grain the coding lost, set by init() with the improved analysis: the basis functions of the
   // 64x64 tiles' DCT ([ sample ][ frequency ]), and per component type (luma, 4:2:0 chroma) and cut-off frequency the
   // shares of the synthesized grain's variance in the tile's coefficients along one direction.
-  void initLostGrainTables   ();
   std::vector<float>  m_tileBasis;
   std::vector<double> m_synthesisMarginals;
 

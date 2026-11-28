@@ -66,6 +66,7 @@ PreProcess::PreProcess( MsgLog& _m )
   , m_doVisAct   ( false )
   , m_doVisActQpa( false )
   , m_cappedCQF  ( false )
+  , m_fitsLostGrain( false )
 {
 }
 
@@ -77,7 +78,7 @@ PreProcess::~PreProcess()
 
 void PreProcess::init( const VVEncCfg& encCfg, bool isFinalPass, NoMallocThreadPool* threadPool )
 {
-  m_gopCfg.initGopList( encCfg.m_DecodingRefreshType, encCfg.m_poc0idr, encCfg.m_IntraPeriod, encCfg.m_GOPSize, encCfg.m_leadFrames, encCfg.m_picReordering, encCfg.m_GOPList, encCfg.m_vvencMCTF, encCfg.m_FirstPassMode, encCfg.m_minIntraDist, encCfg.m_fga ? encCfg.m_fgaInterval : 0 );
+  m_gopCfg.initGopList( encCfg.m_DecodingRefreshType, encCfg.m_poc0idr, encCfg.m_IntraPeriod, encCfg.m_GOPSize, encCfg.m_leadFrames, encCfg.m_picReordering, encCfg.m_GOPList, encCfg.m_vvencMCTF, encCfg.m_FirstPassMode, encCfg.m_minIntraDist, encCfg.m_fgaMaxTempDepth );
   CHECK( m_gopCfg.getMaxTLayer() != encCfg.m_maxTLayer, "max temporal layer of gop configuration does not match pre-configured value" );
   if( encCfg.m_adaptiveIntra == 1 )
   {
@@ -106,6 +107,7 @@ void PreProcess::init( const VVEncCfg& encCfg, bool isFinalPass, NoMallocThreadP
     m_motionSearchCfg.m_vvencMCTF.MCTFSpeed = 4;
     m_motionSearch.init( m_motionSearchCfg, true, threadPool );
   }
+  m_fitsLostGrain      = m_encCfg->m_fga >= 2 && m_encCfg->m_fg.m_fgcSEIEnabled && !m_encCfg->m_fg.m_fgcSEIPerPictureSEI;
 }
 
 
@@ -234,8 +236,8 @@ void PreProcess::xFreeUnused( Picture* pic, const PicList& picList, PicList& don
     if( tp->poc > pic->poc ) continue;   // still waiting for its GOP entry (adaptive intra refresh look-ahead)
     bool keepPic = false;
 
-    // keep previous frames for visual activity
-    keepPic  |= ( m_doVisAct || m_cappedCQF || m_encCfg->m_GOPQPA ) && idx < NUM_QPA_PREV_FRAMES;
+    // keep previous frames for visual activity, and for the lost-grain fit, which reads the same ones
+    keepPic  |= ( m_doVisAct || m_cappedCQF || m_encCfg->m_GOPQPA || m_fitsLostGrain ) && idx < NUM_QPA_PREV_FRAMES;
     // keep previous (first) tl0 pic for sta
     keepPic  |= ! foundTl0 && ( tp->gopEntry->m_temporalId == 0 || m_doTempDown );
     foundTl0 |=                 tp->gopEntry->m_temporalId == 0;  // update found tl0
@@ -340,8 +342,9 @@ void PreProcess::xLinkPrevQpaBufs( Picture* pic, const PicList& picList ) const
 {
   PicShared* picShared = pic->m_picShared;
 
-  // find max previous pictures
-  if( m_doVisAct )
+  // find max previous pictures; the film grain SEI's fit to the lost grain reads them too
+  // (EncGOP::xStoreLostGrainSpectra), also without QPA
+  if( m_doVisAct || m_fitsLostGrain )
   {
     const Picture* prevPics[ NUM_QPA_PREV_FRAMES ];
     xGetPrevPics( pic, picList, prevPics );
