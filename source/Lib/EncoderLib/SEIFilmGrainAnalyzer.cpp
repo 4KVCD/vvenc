@@ -48,6 +48,7 @@ POSSIBILITY OF SUCH DAMAGE.
 
 #include <algorithm>
 #include <cmath>
+#include <functional>
 #include <limits>
 #include <numeric>
 
@@ -3580,6 +3581,33 @@ static void tileMeanAndRoughness( const Pel* src, int stride, int& mean, double&
   roughness = (double) squares - (double) blockSumSquares / ( B * B );
 }
 
+// The roughness (as tileMeanAndRoughness) of the difference of two tiles.
+static double tileDifferenceRoughness( const Pel* org, int orgStride, const Pel* prev, int prevStride )
+{
+  constexpr int T = LOST_GRAIN_TILE, B = 16;
+  int64_t squares = 0, blockSumSquares = 0;
+  for( int by = 0; by < T; by += B )
+  {
+    for( int bx = 0; bx < T; bx += B )
+    {
+      int64_t blockSum = 0;
+      for( int j = 0; j < B; j++ )
+      {
+        const Pel* o = org + ( by + j ) * orgStride + bx;
+        const Pel* p = prev + ( by + j ) * prevStride + bx;
+        for( int i = 0; i < B; i++ )
+        {
+          const int d = o[ i ] - p[ i ];
+          blockSum += d;
+          squares  += d * d;
+        }
+      }
+      blockSumSquares += blockSum * blockSum;
+    }
+  }
+  return (double) squares - (double) blockSumSquares / ( B * B );
+}
+
 // The smoothest 30 % of a level are flat only where the level has that many flat tiles. Where it has few (a level of
 // faces, clothes or foliage), they are its least textured tiles, what the coding took from them is mostly texture, and
 // the fit puts that back as grain on the flat tiles of the same intensity interval: a 1080p chase (gangster_chase, QP
@@ -3747,18 +3775,6 @@ static void addTilePower( const double ofTile[][ LOST_GRAIN_DIRECTIONS ], double
   }
 }
 
-// Adds the squares of a tile's powers (tilePower) to squares (FGAnalyzer::lostGrainPowerAtMost).
-static void addSquaredTilePower( const double ofTile[][ LOST_GRAIN_DIRECTIONS ], double squares[][ LOST_GRAIN_DIRECTIONS ] )
-{
-  for( int b = 0; b < LOST_GRAIN_BANDS; b++ )
-  {
-    for( int d = 0; d < LOST_GRAIN_DIRECTIONS; d++ )
-    {
-      squares[ b ][ d ] += ofTile[ b ][ d ] * ofTile[ b ][ d ];
-    }
-  }
-}
-
 // The grain of a tile is what changes from one picture to the next: where the picture's content stays, the difference
 // of two neighbouring originals holds the grain of both, and half its power is the grain of one.
 static constexpr double TEMPORAL_GRAIN_SHARE = 0.5;
@@ -3787,6 +3803,24 @@ static bool staysStill( const double ofTile[][ LOST_GRAIN_DIRECTIONS ] )
   const double coarse = ofTile[ 0 ][ 0 ] + ofTile[ 0 ][ 1 ];
   const double finer  = ofTile[ 1 ][ 0 ] + ofTile[ 1 ][ 1 ] + ofTile[ 2 ][ 0 ] + ofTile[ 2 ][ 1 ];
   return coarse <= STATIC_TILE_COARSE_SHARE * finer;
+}
+
+// Whether a tile stands still against the same tile of an earlier picture, prev (staysStill), and ofDiff the power of
+// their difference (tilePower). A tile that only repeats prev does not: no grain shows in a difference of zero,
+// whatever the tile holds. diff and coef are scratch buffers of a tile and its coefficients.
+static bool tileStandsStill( const Pel* org, int orgStride, const Pel* prev, int prevStride, const float* basis, Pel* diff, float* coef,
+                             double ofDiff[][ LOST_GRAIN_DIRECTIONS ] )
+{
+  float  mean;
+  double energy;
+  tileDifference( org, orgStride, prev, prevStride, diff, mean, energy );
+  if( energy <= 0.0 )
+  {
+    return false;
+  }
+  tileDct( diff, LOST_GRAIN_TILE, mean, basis, coef );
+  tilePower( coef, energy, ofDiff );
+  return staysStill( ofDiff );
 }
 
 // The grain of a picture can repeat part of the grain of the picture before (a master made by blending neighbouring
@@ -3855,14 +3889,25 @@ void FGAnalyzer::lostGrainSpectra( const CPelBuf& org, const CPelBuf& rec, const
 
   // pass 1: every tile's mean and roughness, listed per level. A small picture (a 4:2:0 chroma plane of 1080p has 120
   // whole tiles, of which the fit would use 36) takes half-overlapping tiles, about four times as many.
+  // The smoothest tiles of a level are those of the least standing roughness: the roughness without the grain's share,
+  // which renews from picture to picture (TEMPORAL_GRAIN_SHARE of the roughness of the difference to the picture
+  // before, where texture that stands still cancels). By roughness itself, the smoothest are those with the least
+  // grain where the grain differs across a level, and they also lose the least of it: on The Beekeeper's studio logo
+  // (extreme coarse colour grain, 4K HDR) the smoothest 30 % by roughness held 0.33 to 0.51 of the grain of the
+  // level's average tile in the levels from 64 to 319 and lost 0.41 to 0.53 of what that tile lost, and the fit put
+  // back 0.43-0.92 of the lost amplitude on luma, against 0.48-0.98 by standing roughness. Without a picture before
+  // (the first of a scene), and where the tile's content moved (below), by roughness. Whether a tile is flat is still
+  // judged by its roughness (flatRoughnessLimit).
   struct Tile
   {
-    int x, y, mean8;
+    int    x, y, mean8;
+    double roughness;
   };
   constexpr int FEW_TILES = 256;
   const int step = (int) ( org.width / T ) * (int) ( org.height / T ) < FEW_TILES ? T / 2 : T;
   std::vector<Tile> tiles;
-  std::vector<std::pair<double, size_t>> levelTiles[ LOST_GRAIN_NUM_LEVELS ];   // (roughness, index in tiles)
+  std::vector<std::pair<double, size_t>> levelTiles[ LOST_GRAIN_NUM_LEVELS ];    // (roughness, index in tiles)
+  std::vector<std::pair<double, size_t>> levelRanked[ LOST_GRAIN_NUM_LEVELS ];   // (standing roughness, index in tiles)
   for( int y = 0; y + T <= (int) org.height; y += step )
   {
     for( int x = 0; x + T <= (int) org.width; x += step )
@@ -3876,8 +3921,12 @@ void FGAnalyzer::lostGrainSpectra( const CPelBuf& org, const CPelBuf& rec, const
       {
         continue;
       }
-      levelTiles[ level ].push_back( { roughness, tiles.size() } );
-      tiles.push_back( { x, y, mean8 } );
+      const double standing = prevOrg.buf ? roughness - TEMPORAL_GRAIN_SHARE * tileDifferenceRoughness( org.bufAt( x, y ), org.stride,
+                                                                                                         prevOrg.bufAt( x, y ), prevOrg.stride )
+                                          : roughness;
+      levelTiles [ level ].push_back( { roughness, tiles.size() } );
+      levelRanked[ level ].push_back( { standing, tiles.size() } );
+      tiles.push_back( { x, y, mean8, roughness } );
     }
   }
 
@@ -3887,24 +3936,76 @@ void FGAnalyzer::lostGrainSpectra( const CPelBuf& org, const CPelBuf& rec, const
   double flatRoughness[ LOST_GRAIN_NUM_LEVELS ];
   for( int level = 0; level < LOST_GRAIN_NUM_LEVELS; level++ )
   {
-    auto& candidates = levelTiles[ level ];
-    std::sort( candidates.begin(), candidates.end() );
+    auto& byRoughness = levelTiles[ level ];
+    std::sort( byRoughness.begin(), byRoughness.end() );
+    std::sort( levelRanked[ level ].begin(), levelRanked[ level ].end() );
     const auto   hasRoughness = []( const std::pair<double, size_t>& c ) { return c.first > 0.0; };
-    const size_t numBlank     = std::find_if( candidates.begin(), candidates.end(), hasRoughness ) - candidates.begin();
-    numSmoothest[ level ]  = candidates.size() * 3 / 10;
-    numRough[ level ]      = candidates.size() - numBlank;
-    flatRoughness[ level ] = numRough[ level ] > 0 ? candidates[ numBlank + numRough[ level ] * FLAT_LEVEL_PERCENTILE / 100 ].first : 0.0;
+    const size_t numBlank     = std::find_if( byRoughness.begin(), byRoughness.end(), hasRoughness ) - byRoughness.begin();
+    numSmoothest[ level ]  = byRoughness.size() * 3 / 10;
+    numRough[ level ]      = byRoughness.size() - numBlank;
+    flatRoughness[ level ] = numRough[ level ] > 0 ? byRoughness[ numBlank + numRough[ level ] * FLAT_LEVEL_PERCENTILE / 100 ].first : 0.0;
   }
-  // of them the tiles that are flat (flatRoughnessLimit)
-  std::vector<uint8_t> selected( tiles.size(), 0 );
+  // The standing roughness holds only where the tile stands still (staysStill): where the content moved, the
+  // difference to the picture before holds the motion, its roughness exceeds the tile's own, and the tile would rank
+  // among the smoothest while what the coding took from it is the moving content's, coarse. Such a tile is ranked by
+  // its roughness. On Top Gun Maverick's sky under a moving camera (4K HDR film scan, picture 104820), ranked by
+  // standing roughness everywhere, a quarter of the fit's tiles at 97-128 moved, the lost power it read at periods of
+  // 6.25-3.125 samples fell from 0.92 to 0.71 of that at 25-12.5, the luma cut-offs went one step coarser (4 / 4 to
+  // 3 / 3) and the decoded grain at those periods from 0.50-0.76 to 0.33-0.50 of the lost; ranked so, 4 / 4 and
+  // 0.55-0.78.
+  // The test needs a tile's coefficients, so it is made only for the tiles that come up: standing roughness is never
+  // above roughness, so the tiles are taken in the order of it (as listed), and one that moves goes back in at its
+  // roughness, among those still to come (moving, the smallest first). That gives the same smoothest tiles as testing
+  // every tile. The test's result is kept for pass 2 (stillness, beforePower).
+  enum : int8_t { UNTESTED, MOVES, STANDS_STILL };
+  struct TilePower
+  {
+    double of[ LOST_GRAIN_BANDS ][ LOST_GRAIN_DIRECTIONS ];
+  };
+  std::vector<int8_t>    stillness( tiles.size(), UNTESTED );
+  std::vector<TilePower> beforePower( tiles.size() );   // of the difference to the picture before, where tested
+  std::vector<float>     coef( K * K );
+  Pel                    diff[ T * T ];
+  const auto standsStill = [ & ]( size_t index )
+  {
+    const Tile& t = tiles[ index ];
+    const bool  still = tileStandsStill( org.bufAt( t.x, t.y ), org.stride, prevOrg.bufAt( t.x, t.y ), prevOrg.stride, m_tileBasis.data(), diff,
+                                         coef.data(), beforePower[ index ].of );
+    stillness[ index ] = still ? STANDS_STILL : MOVES;
+    return still;
+  };
+  // of the smoothest the tiles that are flat (flatRoughnessLimit)
+  std::vector<uint8_t>                   selected( tiles.size(), 0 );
+  std::vector<std::pair<double, size_t>> moving;   // (roughness, index in tiles), a heap of the smallest first
   for( int level = 0; level < LOST_GRAIN_NUM_LEVELS; level++ )
   {
-    const double limit = flatRoughnessLimit( flatRoughness, numRough, level, luma );
-    for( size_t k = 0; k < numSmoothest[ level ]; k++ )
+    const double limit  = flatRoughnessLimit( flatRoughness, numRough, level, luma );
+    const auto&  ranked = levelRanked[ level ];
+    moving.clear();
+    size_t next = 0;
+    for( size_t k = 0; k < numSmoothest[ level ]; )
     {
-      if( levelTiles[ level ][ k ].first <= limit )
+      size_t index;
+      if( !moving.empty() && ( next == ranked.size() || moving.front() < ranked[ next ] ) )
       {
-        selected[ levelTiles[ level ][ k ].second ] = 1;
+        std::pop_heap( moving.begin(), moving.end(), std::greater<>() );
+        index = moving.back().second;
+        moving.pop_back();
+      }
+      else
+      {
+        index = ranked[ next++ ].second;
+        if( prevOrg.buf && !standsStill( index ) )
+        {
+          moving.push_back( { tiles[ index ].roughness, index } );
+          std::push_heap( moving.begin(), moving.end(), std::greater<>() );
+          continue;
+        }
+      }
+      k++;
+      if( tiles[ index ].roughness <= limit )
+      {
+        selected[ index ] = 1;
       }
     }
   }
@@ -3913,9 +4014,7 @@ void FGAnalyzer::lostGrainSpectra( const CPelBuf& org, const CPelBuf& rec, const
   // summed in picture order
   int slot[ 256 ];        // per 8-bit tile mean: its entry in spectra, -1: none yet
   std::fill_n( slot, 256, -1 );
-  std::vector<float>  coef( K * K );
   std::vector<double> overBefore;   // see repeatedGrainFactor
-  Pel diff[ T * T ];
   for( size_t i = 0; i < tiles.size(); i++ )
   {
     if( !selected[ i ] )
@@ -3937,44 +4036,26 @@ void FGAnalyzer::lostGrainSpectra( const CPelBuf& org, const CPelBuf& rec, const
     }
     LostGrainSpectrum& s = spectra[ slot[ t.mean8 ] ];
     addTilePower( ofTile, 1.0, s.lost );
-    addSquaredTilePower( ofTile, s.lostSquared );
     s.tiles++;
-    // The tile's grain, from the picture before, where it shows: not without one, not where the tile only repeats it
-    // (a repeated picture, a still: no grain shows in a difference of zero, whatever the tile holds), and not where
-    // the content moved.
-    if( !prevOrg.buf )
+    // The tile's grain, from the picture before, where it shows: only where the tile stands still against it
+    // (tileStandsStill, tested in pass 1 for every selected tile that has a picture before).
+    if( stillness[ i ] != STANDS_STILL )
     {
       continue;
     }
-    tileDifference( org.bufAt( t.x, t.y ), org.stride, prevOrg.bufAt( t.x, t.y ), prevOrg.stride, diff, mean, energy );
-    if( energy <= 0.0 )
-    {
-      continue;
-    }
-    tileDct( diff, T, mean, m_tileBasis.data(), coef.data() );
-    tilePower( coef.data(), energy, ofTile );
-    if( !staysStill( ofTile ) )
-    {
-      continue;
-    }
-    addTilePower( ofTile, TEMPORAL_GRAIN_SHARE, s.temporal );
+    addTilePower( beforePower[ i ].of, TEMPORAL_GRAIN_SHARE, s.temporal );
     s.temporalTiles++;
     // how much of its grain that difference shows, from the picture two before, where the tile stands still against
     // that one too
-    const double before = repeatTellingPower( ofTile );
+    const double before = repeatTellingPower( beforePower[ i ].of );
     if( !prevOrg2.buf || before <= 0.0 )
     {
       continue;
     }
-    tileDifference( org.bufAt( t.x, t.y ), org.stride, prevOrg2.bufAt( t.x, t.y ), prevOrg2.stride, diff, mean, energy );
-    if( energy > 0.0 )
+    if( tileStandsStill( org.bufAt( t.x, t.y ), org.stride, prevOrg2.bufAt( t.x, t.y ), prevOrg2.stride, m_tileBasis.data(), diff, coef.data(),
+                         ofTile ) )
     {
-      tileDct( diff, T, mean, m_tileBasis.data(), coef.data() );
-      tilePower( coef.data(), energy, ofTile );
-      if( staysStill( ofTile ) )
-      {
-        overBefore.push_back( repeatTellingPower( ofTile ) / before );
-      }
+      overBefore.push_back( repeatTellingPower( ofTile ) / before );
     }
   }
   // the grain the picture's differences do not show because it repeats (repeatedGrainFactor)
@@ -4043,6 +4124,7 @@ FGAnalyzer::TileGrain FGAnalyzer::tileGrain( const LostGrainSpectrum& pooled, co
   const int ofPool    = pooled.temporalTiles;
   const int ofEarlier = std::min( earlier.temporalTiles, std::max( 0, TILE_GRAIN_KNOWN_TILES - ofPool ) );
   const int unknown   = std::max( 0, TILE_GRAIN_KNOWN_TILES - ofPool - ofEarlier );
+  grain.unknownShare = double( unknown ) / TILE_GRAIN_KNOWN_TILES;
   for( int b = 0; b < LostGrainPower::BANDS; b++ )
   {
     for( int d = 0; d < LostGrainPower::DIRECTIONS; d++ )
@@ -4095,7 +4177,8 @@ void FGAnalyzer::rememberTileGrain( const std::vector<LostGrainSpectrum>& ofPict
 FGAnalyzer::LostGrainPower FGAnalyzer::lostGrainPower( const LostGrainSpectrum& pooled, const TileGrain& grain )
 {
   LostGrainPower p;
-  p.tiles = pooled.tiles;
+  p.tiles             = pooled.tiles;
+  p.unknownGrainShare = grain.unknownShare;
   if( pooled.tiles <= 0 )
   {
     return p;
@@ -4105,36 +4188,6 @@ FGAnalyzer::LostGrainPower FGAnalyzer::lostGrainPower( const LostGrainSpectrum& 
     for( int d = 0; d < LostGrainPower::DIRECTIONS; d++ )
     {
       p.lost[ b ][ d ] = std::min( pooled.lost[ b ][ d ] / pooled.tiles, grain.power[ b ][ d ] );
-    }
-  }
-  return p;
-}
-
-// The tiles of one picture are a sample of what the coding took from the interval in it, and their mean has the
-// sample's error: the tiles' powers differ (other content, other block sizes and quantizers), and the smoothest tiles
-// are other ones in every picture. This many standard errors of the mean are what that error explains.
-static constexpr double LOST_GRAIN_STANDARD_ERRORS = 2.0;
-
-// As in lostGrainPower the lost grain is at most the grain the tiles hold, which is the pool's for every picture of
-// it: the grain is the film's, and a picture differs from its neighbours in what the coding took from it. With each
-// picture limited by the grain its own standing tiles showed, the lowest of the pool's fits was that of the picture
-// whose difference showed least (the montage's repeated pictures, see repeatedGrainFactor), or of the one picture
-// that had standing tiles enough to count.
-FGAnalyzer::LostGrainPower FGAnalyzer::lostGrainPowerAtMost( const LostGrainSpectrum& ofPicture, const TileGrain& grain )
-{
-  LostGrainPower p = lostGrainPower( ofPicture, grain );
-  const int tiles = ofPicture.tiles;
-  if( tiles < 2 )
-  {
-    return p;
-  }
-  for( int b = 0; b < LostGrainPower::BANDS; b++ )
-  {
-    for( int d = 0; d < LostGrainPower::DIRECTIONS; d++ )
-    {
-      const double mean     = ofPicture.lost[ b ][ d ] / tiles;
-      const double variance = std::max( 0.0, ofPicture.lostSquared[ b ][ d ] - tiles * mean * mean ) / ( tiles - 1 );   // of a tile's power
-      p.lost[ b ][ d ]      = std::min( mean + LOST_GRAIN_STANDARD_ERRORS * std::sqrt( variance / tiles ), grain.power[ b ][ d ] );
     }
   }
   return p;
@@ -4370,9 +4423,13 @@ int FGAnalyzer::equalPowerScale( int s, bool chroma420, int h0, int w0, int h, i
   return (int) ( s * amp0 / amp + 0.5 );
 }
 
-int FGAnalyzer::lostGrainCapScale( int s0, bool chroma420, int h0, int w0, int h, int w, int largestScale )
+int FGAnalyzer::lostGrainCapScale( int s0, bool chroma420, int h0, int w0, int h, int w, int largestScale, double unknownShare )
 {
-  return std::min( largestScale, (int) ( equalPowerScale( s0, chroma420, h0, w0, h, w ) * std::sqrt( LOST_GRAIN_CAP_POWER ) + 0.5 ) );
+  if( unknownShare <= 0.0 )
+  {
+    return largestScale;
+  }
+  return std::min( largestScale, (int) ( equalPowerScale( s0, chroma420, h0, w0, h, w ) * std::sqrt( LOST_GRAIN_CAP_POWER / unknownShare ) + 0.5 ) );
 }
 
 // The analyzer chooses the log2 scale factor so that its largest scaling factor just fits MAX_SCALING_FACTOR
@@ -4540,9 +4597,10 @@ FGAnalyzer::LostGrainFit FGAnalyzer::lostGrainFit( const LostGrainPower& power, 
   const double sigmaUnit = shape.patternStddev * unit;
   // Up to the largest scaling factor that can be signalled (coarser cut-offs need a larger one for the same grain power,
   // and the cost of one that cannot be signalled would let the caller choose cut-offs whose grain then falls short), and
-  // to LOST_GRAIN_CAP_POWER times the analyzer's grain power.
-  const double capSigma = std::sqrt( power0 * LOST_GRAIN_CAP_POWER * ( 1.0 + 1e-9 ) / shape.blockShare );
-  const int    maxScale = std::min( largestScale, (int) ( capSigma / sigmaUnit ) );
+  // to LOST_GRAIN_CAP_POWER over the tiles' unknown grain share times the analyzer's grain power (lostGrainCapScale).
+  const double unknown  = power.unknownGrainShare;
+  const double capSigma = unknown > 0.0 ? std::sqrt( power0 * LOST_GRAIN_CAP_POWER / unknown * ( 1.0 + 1e-9 ) / shape.blockShare ) : 0.0;
+  const int    maxScale = unknown > 0.0 ? std::min( largestScale, (int) ( capSigma / sigmaUnit ) ) : largestScale;
   const LostGrainTarget target = lostGrainTarget( power, bands );
   auto synthesizedAt = [ & ]( int s, double synthesized[][ LOST_GRAIN_DIRECTIONS ] )
   {
