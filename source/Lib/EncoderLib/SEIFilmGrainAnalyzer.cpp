@@ -4472,6 +4472,107 @@ int FGAnalyzer::lostGrainSignalledScales( int log2ScaleFactor, SeiFgc::CompModel
   return bits;
 }
 
+// Every decoder applies one scaling factor per 8-bit level (VVdeC and its GPU synthesis per sample, FFmpeg's h274 per
+// 8x8 block), so where one interval's scaling factor jumps to the next the grain jumps along a contour of the picture.
+// On Beekeeper's studio logo the glow round the moon had 7.8 up to level 68 and 14.2 from 69 on: the added grain rose
+// 1.6x within 4 levels, an edge that followed the moon. smoothScaleSteps() makes each rise toward brighter levels
+// between touching intervals with the same cut-off frequencies a staircase inside the higher interval: steps of at most
+// a tenth (or 1/16 of the component's largest scaling factor, as factors of a few units cannot step by a tenth), each
+// held for at least SMOOTH_HOLD_LEVELS levels. A level outside every interval (no grain) ends a staircase: grain is never ramped up from
+// none. If the staircase needs more than SMOOTH_MAX_INTERVALS intervals, coarser steps are tried, then none.
+static constexpr int SMOOTH_HOLD_LEVELS   = 4;
+static constexpr int SMOOTH_MAX_INTERVALS = 32;
+static constexpr int NUM_LEVELS_8BIT      = 256;
+
+void FGAnalyzer::smoothScaleSteps( SeiFgc::CompModel compModel[ MAX_NUM_COMP ] )
+{
+  for( int c = 0; c < MAX_NUM_COMP; c++ )
+  {
+    SeiFgc::CompModel& cm = compModel[ c ];
+    if( !cm.presentFlag || cm.numIntensityIntervals < 2 )
+    {
+      continue;
+    }
+    // per 8-bit level: the interval that holds it (-1: none) and its scaling factor
+    int interval[ NUM_LEVELS_8BIT ];
+    int scale   [ NUM_LEVELS_8BIT ] = {};
+    std::fill_n( interval, NUM_LEVELS_8BIT, -1 );
+    int largest = 0;
+    for( int i = 0; i < cm.numIntensityIntervals; i++ )
+    {
+      const auto& iv = cm.intensityValues[ i ];
+      for( int l = iv.intensityIntervalLowerBound; l <= iv.intensityIntervalUpperBound; l++ )
+      {
+        interval[ l ] = i;
+        scale   [ l ] = iv.compModelValue[ 0 ];
+      }
+      largest = std::max( largest, iv.compModelValue[ 0 ] );
+    }
+    // levels a and b belong to one staircase when both are in intervals with the same cut-off frequencies
+    auto sameStaircase = [ & ]( int a, int b )
+    {
+      if( interval[ a ] < 0 || interval[ b ] < 0 )
+      {
+        return false;
+      }
+      const std::vector<int>& va = cm.intensityValues[ interval[ a ] ].compModelValue;
+      const std::vector<int>& vb = cm.intensityValues[ interval[ b ] ].compModelValue;
+      return std::equal( va.begin() + 1, va.end(), vb.begin() + 1, vb.end() );
+    };
+
+    for( int stepDivisor : { 10, 7, 5, 3 } )
+    {
+      auto oneStepUp = [ & ]( int s ) { return s + std::max( { 1, s / stepDivisor, largest / 16 } ); };
+      int  stair[ NUM_LEVELS_8BIT ];
+      std::copy_n( scale, NUM_LEVELS_8BIT, stair );
+      // Upward through the levels: a level may exceed the level below it by one step only once that one's value has
+      // been held for SMOOTH_HOLD_LEVELS levels. Only rises toward brighter levels get a staircase. A fall toward the
+      // bright end is the analyzer's fall-off beyond the intensities it measured (VTM's, extendPoints()); a staircase
+      // there takes the grain of the brightest areas: on the studio logo the moon got 20-40 where the hard fall left
+      // it 42-54 (added grain std, 10 bit; the source has 56-65).
+      int held = 0;
+      for( int l = 1; l < NUM_LEVELS_8BIT; l++ )
+      {
+        if( !sameStaircase( l - 1, l ) )
+        {
+          held = 0;
+          continue;
+        }
+        held++;
+        const int limit = held >= SMOOTH_HOLD_LEVELS ? oneStepUp( stair[ l - 1 ] ) : stair[ l - 1 ];
+        stair[ l ]      = std::min( stair[ l ], limit );
+        if( stair[ l ] != stair[ l - 1 ] )
+        {
+          held = 0;
+        }
+      }
+
+      // runs of equal factor within one staircase become the intervals
+      std::vector<SeiFgc::CompModelIntensityValues> steps;
+      for( int l = 0; l < NUM_LEVELS_8BIT; l++ )
+      {
+        if( interval[ l ] < 0 )
+        {
+          continue;
+        }
+        if( steps.empty() || l == 0 || !sameStaircase( l - 1, l ) || stair[ l ] != stair[ l - 1 ] )
+        {
+          steps.push_back( cm.intensityValues[ interval[ l ] ] );
+          steps.back().intensityIntervalLowerBound = (uint8_t) l;
+          steps.back().compModelValue[ 0 ]         = stair[ l ];
+        }
+        steps.back().intensityIntervalUpperBound = (uint8_t) l;
+      }
+      if( (int) steps.size() <= std::max<int>( SMOOTH_MAX_INTERVALS, cm.numIntensityIntervals ) )
+      {
+        cm.intensityValues       = std::move( steps );
+        cm.numIntensityIntervals = (uint8_t) cm.intensityValues.size();
+        break;
+      }
+    }
+  }
+}
+
 // --------------------------------------------------------------------------------------------------------------------
 // The fit
 // --------------------------------------------------------------------------------------------------------------------

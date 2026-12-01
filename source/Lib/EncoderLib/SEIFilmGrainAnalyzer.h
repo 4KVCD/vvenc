@@ -232,6 +232,10 @@ public:
   // returns the number of halvings, by which the caller lowers the SEI's log2 scale factor.
   static int lostGrainLargestScale( int log2ScaleFactor );
   static int lostGrainSignalledScales( int log2ScaleFactor, SeiFgc::CompModel compModel[ MAX_NUM_COMP ] );
+  // Turns every rise of the scaling factor toward brighter levels between touching intervals of the frequency model into
+  // a staircase inside the higher interval, so the synthesized grain draws no edge where one interval meets the next.
+  // Levels only go down: none gets a larger scaling factor than its interval had.
+  static void smoothScaleSteps( SeiFgc::CompModel compModel[ MAX_NUM_COMP ] );
   // The scaling factor at cut-offs (h, w) whose synthesized in-block power equals that of scale s at (h0, w0); it can
   // be larger than any that is signalled.
   static int equalPowerScale( int s, bool chroma420, int h0, int w0, int h, int w );

@@ -3675,7 +3675,14 @@ void EncGOP::xWriteLeadingSEIs( Picture& pic, AccessUnitList& accessUnit )
     }
     if( xFilmGrainSeiNeeded( *slice, sei, pic.chromaFormat ) || scaled )
     {
-      leadingSeiMessages.push_back( new SeiFgc( sei ) );
+      SeiFgc* written = new SeiFgc( sei );
+      // Only the written message gets the staircases: the fit's state and the comparison with the picture before
+      // (xFilmGrainSeiNeeded) work on the intervals as fitted. The AR model keeps its intervals for now.
+      if( scaled && written->filmGrainModelId == 0 )
+      {
+        FGAnalyzer::smoothScaleSteps( written->compModel );
+      }
+      leadingSeiMessages.push_back( written );
     }
   }
 
