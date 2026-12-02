@@ -451,6 +451,10 @@ void RateCtrl::writeStatsHeader()
     { "QP",           m_pcEncCfg->m_QP },
     { "RCInitialQP",  m_pcEncCfg->m_RCInitialQP }
   };
+  if( m_pcEncCfg->m_adaptiveIntra )
+  {
+    header[ "AdaptiveIntra" ] = (int)m_pcEncCfg->m_adaptiveIntra;   // it changes the GOP structure; absent means off
+  }
   m_rcStatsFHandle << header << std::endl;
 }
 
@@ -481,6 +485,8 @@ void RateCtrl::readStatsHeader()
   if( header[ "CTUSize" ]      != m_pcEncCfg->m_CTUSize )      msg.log( VVENC_WARNING, "WARNING: wrong CTU size in rate control statistics file\n" );
   if( header[ "GOPSize" ]      != m_pcEncCfg->m_GOPSize )      msg.log( VVENC_WARNING, "WARNING: wrong GOP size in rate control statistics file\n" );
   if( header[ "IntraPeriod" ]  != m_pcEncCfg->m_IntraPeriod )  msg.log( VVENC_WARNING, "WARNING: wrong intra period in rate control statistics file\n" );
+  const int adaptiveIntra = header.find( "AdaptiveIntra" ) != header.end() && header[ "AdaptiveIntra" ].is_number() ? header[ "AdaptiveIntra" ].get<int>() : 0;
+  if( adaptiveIntra            != m_pcEncCfg->m_adaptiveIntra ) msg.log( VVENC_WARNING, "WARNING: wrong adaptive intra refresh mode in rate control statistics file\n" );
 }
 #endif // VVENC_ENABLE_THIRDPARTY_JSON
 

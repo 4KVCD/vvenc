@@ -806,7 +806,8 @@ typedef struct vvenc_config
                                                                                          // many half quantization steps is decided all zero without its per-coefficient search, as a fixed point value with 6
                                                                                          // fractional bits [0...4.0) (default 1.0: in RDOQ2 the levels that round to 0; 0: off)
   int8_t              m_reservedInt8_1;
-  int32_t             m_reservedInt32;
+  int8_t              m_reservedInt8_8[3];
+  int8_t              m_adaptiveIntra;                                                   // adaptive intra refresh (0: off, 1: I pictures where they pay at scene cuts and in the slice type adaptation, 2: the cost test for the slice type adaptation only)
   int8_t              m_fastAMVR;                                                        // 1: no AMVR search where the best mode is skip, where the motion search with quarter-sample MVDs costs more than
                                                                                          // 1.1 times the best mode or its largest MVD is below half a sample, and no 4-sample MVDs where that MVD
                                                                                          // is below 4 samples (default 0: off)
