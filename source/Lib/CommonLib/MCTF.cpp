@@ -1068,6 +1068,8 @@ void MCTF::filter( const std::deque<Picture*>& picFifo, int filterIdx )
   // So with the improved analysis (--fga 2) the picture after it, whose neighbours are both inside the shot, is analysed
   // as well and restarts the shot's statistics without the start's analysis (EncGOP::xIssueFgaTask), which then serves
   // the start picture alone. PreProcess has marked the cut on the picture before it by then (fgaLastSceneCutPoc).
+  // POCs follow the input order here and never restart (POC0IDR and leading pictures change only the coding order),
+  // so POC 1 is always the picture after the first shot start, POC 0.
   const bool fgaShotRestart    = fgaShots && m_encCfg->m_fga >= 2
                                  && ( pic->poc == 1 || pic->m_picShared->fgaLastSceneCutPoc() == pic->poc - 1 );
   const bool fgaPicture        = m_encCfg->m_fga && m_isFinalPass
