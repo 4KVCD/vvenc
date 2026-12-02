@@ -51,6 +51,7 @@ POSSIBILITY OF SUCH DAMAGE.
 #include "Slice.h"
 #include "CodingStructure.h"
 #include "BitStream.h"
+#include "Tg2Probes.h"
 
 #include <deque>
 #include <chrono>
@@ -201,6 +202,22 @@ struct Picture : public UnitArea
   // psy-rd: the share of the source's fine-band blocks that did not change against the neighbouring source picture
   // (PreProcess::xGetPsyStableShare): animation, graphics and repeated pictures are stable, camera grain is not
   float                psyStableShare = 0.f;
+  // Tune grain v2 probes (Tg2Probes.h), set before the picture's CTUs are coded (EncSlice::xInitTg2Picture):
+  // the QP of each 64x64 block against the slice QP, from the variance boost and TPL, tg2BlockQpUnitsPerRow per row
+  // (empty when both are off), and the levels of the quantization matrices the picture's scaling lists are made from
+  std::vector<int8_t>  tg2BlockQpOffsets;
+  int                  tg2BlockQpUnitsPerRow = 0;
+  Tg2QmLevels          tg2QmLevels;
+  // Tune film probes (EncSlice::initPic): the mean 8-bit luma of the source (-1: not measured; VVENC_TG2_LUMABIAS), the
+  // fork's noisy-picture gate (VVENC_TG2_NOISE), and on noisy pictures the cost factors in percent of single-reference
+  // candidates (VVENC_TG2_UNIPRED) and of the half-sample smoothing filter (VVENC_TG2_IFS); 100: no factor
+  int                  tg2AvgLuma      = -1;
+  // Two-pass rate control with VVENC_TG2_TPL: the picture's level, the reference QP of the sharpness probe in place of
+  // the sequence's (Quant::xTg2SharpnessRounding512); -1 elsewhere
+  int                  tg2SharpRefQp   = -1;
+  bool                 tg2Noisy        = false;
+  int                  tg2UniPredBias  = 100;
+  int                  tg2SmoothBias   = 100;
   // psy-rd: 1 at a 4-sample grid position (psyGridW per row) whose 16x16 tile lies within 16 samples of a source edge
   // (RdCost::buildPsyEdgeGate); empty when psy is off
   std::vector<uint8_t> psyEdgeGate;

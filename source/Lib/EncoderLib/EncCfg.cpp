@@ -155,6 +155,7 @@ void VVEncCfg::xInitCfgMembers()
   m_fgaStrength         = m_fgaStrengthVal / 64.0;
   m_psyRdStrength       = psyRdStrength( 1.0 );
   m_psyRdoqStrength     = psyRdoqStrength( 1.0 );
+  m_tg2                 = Tg2Probes::fromEnvironment();
   m_MaxQT[0]            =
   m_MaxQT[1]            = 
   m_MaxQT[2]            = m_CTUSize;

@@ -760,15 +760,33 @@ namespace DQIntern
     // the all-zero sub-block limit of the trellis (xPopulateTrellis), in half quantization steps of 1 << m_QShift;
     // m_QShift = QUANT_SHIFT - 1 + qpPer + transformShift is at least 10 (transformShift >= -3)
     m_thresSSbb                 = Quant::sbbSkipLimit( m_SbbSkipThrVal, m_QShift );
+    if( m_tg2DistOnlyLuma && isLuma( compID ) )
+    {
+      // Tune grain v2 probe VVENC_TG2_SHARPTX: the two cuts before the trellis are where the last position is really
+      // trimmed, and both carry a rate argument. Here they are the cuts the distortion alone allows. A quantization
+      // index is worth 1 << m_QShift (half a quantizer step). The scan starts in the quantizer whose first non-zero
+      // index is 2, nearer than 0 from an amplitude of 1 index on: the first-position threshold at its 1.0
+      // (m_DqThrVal 8). A sub-block is all zero in both quantizers below half an index: the skip limit at 0.5.
+      m_thresLast               = TCoeff( int64_t( 8 ) << ( m_QShift - 1 ) );
+      m_thresSSbb               = Quant::sbbSkipLimit( 32, m_QShift );
+    }
     // distortion calculation parameters
     const int64_t qScale        = (gValue==-1) ? m_QScale : gValue;
     const int nomDShift =
       SCALE_BITS - 2 * (nomTransformShift + DISTORTION_PRECISION_ADJUSTMENT(channelBitDepth)) + m_QShift + (needsSqrt2ScaleAdjustment ? 1 : 0);
     const double  qScale2       = double( qScale * qScale );
     const double  nomDistFactor = ( nomDShift < 0 ? 1.0/(double(int64_t(1)<<(-nomDShift))*qScale2*lambda) : double(int64_t(1)<<nomDShift)/(qScale2*lambda) );
-    const uint32_t pow2dfShift   = (uint32_t)( nomDistFactor * qScale2 ) + 1;
-    const int     dfShift       = ceilLog2( pow2dfShift );
+    // Tune grain v2 probe VVENC_TG2_SHARPTX: its lambda is up to 1024 times smaller, and the distortion factor then
+    // leaves the 32 bits it has below (a 64x64 block has 5 bits to spare at QP 29, none at QP 0); too small a shift
+    // overflows the distortion of the block's largest coefficients, the DC first. The shift is then taken from the
+    // factor itself (m_DistShift stays at 0 or above down to the lowest QP), and the factor is not converted: an
+    // out-of-range conversion is undefined, and the compiler drops a range test that follows it.
+    const double   distFactorScale = nomDistFactor * qScale2;
+    const bool     tg2WideFactor   = m_tg2DistOnlyLuma && distFactorScale >= double( std::numeric_limits<uint32_t>::max() );
+    const uint32_t pow2dfShift   = (uint32_t)( tg2WideFactor ? 0.0 : distFactorScale ) + 1;
+    const int     dfShift       = tg2WideFactor ? int( std::ceil( std::log2( distFactorScale + 1.0 ) ) ) : ceilLog2( pow2dfShift );
     m_DistShift                 = 62 + m_QShift - 2*maxLog2TrDynamicRange - dfShift;
+    CHECK( m_tg2DistOnlyLuma && m_DistShift < 0, "the distortion scale of the trellis left its 62 bits" );
     m_DistAdd                   = (int64_t(1) << m_DistShift) >> 1;
     m_DistStepAdd               = ((m_DistShift+m_QShift)>=64 ? (int64_t)( nomDistFactor * pow(2,m_DistShift+m_QShift) + .5 ) : (int64_t)( nomDistFactor * double(int64_t(1)<<(m_DistShift+m_QShift)) + .5 ));
     m_DistOrgFact               = (int64_t)( nomDistFactor * double(int64_t(1)<<(m_DistShift+1       )) + .5 );
@@ -1549,11 +1567,62 @@ DepQuant::~DepQuant()
 {
 }
 
+// Tune grain v2 probe VVENC_TG2_SHARPTX. The fork (full_loop.c 1268-1293, sharp_tx 1 with delta QP present, luma only)
+// runs its RDOQ with a rate weight of 0 on levels rounded to nearest (quantize_fp, 2071-2092), and without trimming the
+// end of the block (927, 1174): the luma levels follow the distortion alone. The trellis here cannot run at lambda 0
+// (Quantizer::initQuantBlock divides by it), and its rates sit in the SIMD kernels and in tables kept between blocks. So
+// the rate keeps a weight of 1 / 1024 instead: the distortion scale of the trellis follows the lambda
+// (Quantizer::initQuantBlock: m_DistShift), every decision between paths of different distortion is the distortion's,
+// and paths of equal distortion take the cheaper one. The cuts before the trellis: Quantizer::initQuantBlock.
+static const double TG2_SHARP_TX_RATE_WEIGHT  = 1.0 / 1024.0;
+// The light rule for chroma (full_loop.c 2158-2175, 1285-1287; light_rdoq 1): a rate weight of 10 % for a chroma block
+// that is nearly flat before the rate-distortion pass
+static const double TG2_LIGHT_RDOQ_RATE_WEIGHT = 0.1;
+
+void DepQuant::setTg2SharpTx( int mode )
+{
+  m_tg2SharpTx = mode;
+  m_quant.setTg2DistOnlyLuma( mode > 0 );
+  m_quantBlockMemo = DQIntern::QuantBlockMemo();   // the cuts are part of what it keeps
+}
+
+// The fork's test on the levels of plain rounding (quantize_fp): the DC level within +-1 and the last level in the first
+// sixteenth of the scan, or the DC level within +-4 and nothing after it. Plain rounding here: to the nearest multiple
+// of two quantization indices, the quantizer step dependent quantization works with. The fork applies the rule in its
+// final encode pass only; VVenC quantizes once, so every chroma quantization takes it.
+bool DepQuant::xTg2IsNearFlatChroma( const TransformUnit& tu, const ComponentID compID, const CCoeffBuf& srcCoeff, const QpParam& cQP ) const
+{
+  const CompArea&    area           = tu.blocks[compID];
+  const int          qpDQ           = cQP.Qp( false ) + 1;
+  const int          qpPer          = qpDQ / 6;
+  const int          qpRem          = qpDQ - 6 * qpPer;
+  const bool         sqrt2Scale     = TU::needsSqrt2Scale( tu, compID );
+  const int          channelBitDepth = tu.cs->sps->bitDepths[toChannelType( compID )];
+  const int          transformShift = getTransformShift( channelBitDepth, area.size(), tu.cs->sps->getMaxLog2TrDynamicRange() ) - ( sqrt2Scale ? 1 : 0 );
+  const int          stepShift      = QUANT_SHIFT + qpPer + transformShift;   // a quantizer step: two quantization indices
+  const int64_t      qScale         = g_quantScales[sqrt2Scale ? 1 : 0][qpRem];
+  const auto         levelOf        = [&]( TCoeff coeff ) { return ( int64_t( abs( coeff ) ) * qScale + ( int64_t( 1 ) << ( stepShift - 1 ) ) ) >> stepShift; };
+  const ScanElement* scan           = getScanOrder( SCAN_GROUPED_4x4, Log2( area.width ), Log2( area.height ) );
+  const TCoeff*      coeff          = srcCoeff.buf;
+  const int          numCoeffs      = area.width * area.height;
+
+  int lastScanIdx = numCoeffs - 1;
+  while( lastScanIdx >= 0 && levelOf( coeff[scan[lastScanIdx].idx] ) == 0 )
+  {
+    lastScanIdx--;
+  }
+  const int     numToLast = lastScanIdx + 1;   // AV1's eob
+  const int64_t dcLevel   = levelOf( coeff[0] );
+  return numToLast > 0 && ( ( dcLevel <= 1 && numToLast <= numCoeffs / 16 ) || ( dcLevel <= 4 && numToLast <= 1 ) );
+}
+
 void DepQuant::quant( TransformUnit& tu, const ComponentID compID, const CCoeffBuf& pSrc, TCoeff& uiAbsSum, const QpParam& cQP, const Ctx& ctx )
 {
+  // tune grain v2 probe: luma levels by distortion alone (not transform skip, which RDOQ quantizes)
+  const bool tg2DistOnly = m_tg2SharpTx > 0 && isLuma( compID ) && tu.cs->slice->depQuantEnabled && tu.mtsIdx[compID] != MTS_SKIP;
   // selective RDOQ zeroes a block whose coefficients all lie below the plain dead zone; psy-rdoq's credit can keep such
-  // coefficients, so its blocks always go through the quantizer
-  if( tu.cs->picture->useSelectiveRdoq && !m_quant.usesPsyRdoq( tu, compID ) && !xNeedRDOQ( tu, compID, pSrc, cQP ) )
+  // coefficients, so its blocks always go through the quantizer; so do blocks whose levels the distortion alone decides
+  if( tu.cs->picture->useSelectiveRdoq && !m_quant.usesPsyRdoq( tu, compID ) && !tg2DistOnly && !xNeedRDOQ( tu, compID, pSrc, cQP ) )
   {
     tu.lastPos[compID] = -1;
     uiAbsSum           =  0;
@@ -1583,7 +1652,15 @@ void DepQuant::quant( TransformUnit& tu, const ComponentID compID, const CCoeffB
     // LevelLambda scales the lambda of the luma level decisions only: below 1.0 a small coefficient survives more often
     // (a smaller deadzone, as x264's --tune grain lowers its trellis deadzones); mode decisions, chroma and transform
     // skip (RDOQ) keep theirs
-    const double dqLambda = isLuma( compID ) ? Quant::m_dLambda * m_levelLambdaScale : Quant::m_dLambda;
+    double dqLambda = isLuma( compID ) ? Quant::m_dLambda * m_levelLambdaScale : Quant::m_dLambda;
+    if( tg2DistOnly )
+    {
+      dqLambda *= TG2_SHARP_TX_RATE_WEIGHT;
+    }
+    else if( m_tg2SharpTx == 2 && isChroma( compID ) && xTg2IsNearFlatChroma( tu, compID, pSrc, cQP ) )
+    {
+      dqLambda *= TG2_LIGHT_RDOQ_RATE_WEIGHT;
+    }
     xQuantDQ( tu, pSrc, compID, cQP, dqLambda, ctx, uiAbsSum, enableScalingLists, quantCoeff );
   }
   else

@@ -50,6 +50,7 @@ POSSIBILITY OF SUCH DAMAGE.
 #include "Contexts.h"
 #include "ContextModelling.h"
 #include "UnitPartitioner.h"
+#include "Tg2Probes.h"
 
 //! \ingroup CommonLib
 //! \{
@@ -101,6 +102,10 @@ public:
   int rem( const bool ts ) const { return rems[ts?1:0]; }
 }; // END STRUCT DEFINITION QpParam
 
+// tune grain v2 probe VVENC_TG2_QM: VVC's scaling list of a block from the log2 of its longer side and its list type
+// (getScalingListType); -1: none
+int tg2ScalingListId( int log2LongerSide, int listType );
+
 /// transform and quantization class
 class Quant
 {
@@ -136,6 +141,24 @@ public:
   bool getScalingListEnabled      ()   { return m_scalingListEnabled; }
   virtual void setFlatScalingList ( const int maxLog2TrDynamicRange[MAX_NUM_CH], const BitDepths &bitDepths );
 
+  // Tune grain v2 probe VVENC_TG2_QM (Tg2Probes.h). A quantizer that owns its tables fills them from these scaling lists
+  // instead of flat ones (set before setFlatScalingList; the lists must outlive the call). Every other quantizer takes
+  // the tables of the owner whose lists its picture signals: adoptScalingListsOf, before the picture's blocks are coded.
+  void         setTg2ScalingLists ( const Tg2ScalingLists* lists ) { m_tg2ScalingLists = lists; }
+  virtual void adoptScalingListsOf( const Quant* owner );
+
+  // Tune grain v2 probes on the quantizers that run without dependent quantization (QuantRDOQ::quant, Quant::quant)
+  struct Tg2Tools
+  {
+    int  sharpTx   = 0;   // Tg2Probes::sharpTx
+    int  noiseNorm = 0;   // Tg2Probes::noiseNorm
+    int  sharpness = 0;   // Tg2Probes::sharpness
+    int  sharpnessRefQp = 0;   // the QP below which the sharpness probe acts: that of the pictures nothing depends on
+    // the probes that replace or follow RDOQ (QuantRDOQ::quant); the sharpness one is in the plain quantizer
+    bool changeLevels() const { return sharpTx > 0 || noiseNorm > 0; }
+  };
+  void         setTg2Tools        ( const Tg2Tools& tools ) { m_tg2Tools = tools; }
+
   // quantization
   virtual void quant              ( TransformUnit& tu, const ComponentID compID, const CCoeffBuf& pSrc, TCoeff &uiAbsSum, const QpParam& cQP, const Ctx& ctx );
   // de-quantization
@@ -143,7 +166,11 @@ public:
 
 protected:
   bool    xNeedRDOQ               ( TransformUnit& tu, const ComponentID compID, const CCoeffBuf& pSrc, const QpParam& cQP );
+  Tg2Tools m_tg2Tools;
 private:
+  const Tg2ScalingLists* m_tg2ScalingLists = nullptr;   // setTg2ScalingLists
+  // what the tune grain v2 probe VVENC_TG2_SHARPQ adds to the plain quantizer's rounding offset, in 1 / 512 of a step
+  int     xTg2SharpnessRounding512( const TransformUnit& tu ) const;
   void    xInitScalingList        ( const Quant* other, bool useScalingLists );
   void    xDestroyScalingList     ();
   void    xSetFlatScalingList     ( uint32_t list, uint32_t sizeX, uint32_t sizeY, int qp );

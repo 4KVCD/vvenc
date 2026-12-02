@@ -69,12 +69,25 @@ public:
 
 public:
   void setFlatScalingList   ( const int maxLog2TrDynamicRange[MAX_NUM_CH], const BitDepths &bitDepths );
+  void adoptScalingListsOf  ( const Quant* owner );
   // quantization
   void quant                ( TransformUnit& tu, const ComponentID compID, const CCoeffBuf& pSrc, TCoeff &uiAbsSum, const QpParam& cQP, const Ctx& ctx );
   void forwardRDPCM         ( TransformUnit& tu, const ComponentID compID, const CCoeffBuf& pSrc, TCoeff &uiAbsSum, const QpParam& cQP, const Ctx &ctx );
   void rateDistOptQuantTS   ( TransformUnit& tu, const ComponentID compID, const CCoeffBuf& coeffs, TCoeff &absSum, const QpParam& qp, const Ctx &ctx );
 
+protected:
+  // whether the tune grain v2 probes of this quantizer (Quant::Tg2Tools) quantize the block: they are ported for
+  // transform blocks without dependent quantization, transform skip and sign data hiding
+  bool xTg2QuantizesBlock   ( const TransformUnit& tu, const ComponentID compID ) const;
+
 private:
+  // RDOQ, or the plain quantizer where RDOQ is off
+  void    xQuantRdoqOrPlain              ( TransformUnit& tu, const ComponentID compID, const CCoeffBuf& pSrc, TCoeff &uiAbsSum, const QpParam& cQP, const Ctx& ctx );
+  // tune grain v2 probes (QuantRDOQ.cpp: the fork's svt_aom_quantize_inv_quantize)
+  struct Tg2QuantScale;
+  void    xTg2QuantByDistortion          ( TransformUnit& tu, const ComponentID compID, const CCoeffBuf& pSrc, TCoeff &uiAbsSum, const QpParam& cQP );
+  bool    xTg2IsNearFlatChroma           ( const TransformUnit& tu, const ComponentID compID, const CCoeffBuf& pSrc, const QpParam& cQP );
+  void    xTg2NormalizeNoise             ( TransformUnit& tu, const ComponentID compID, const CCoeffBuf& pSrc, TCoeff &uiAbsSum, const QpParam& cQP );
   double* xGetErrScaleCoeffSL            ( uint32_t list, uint32_t sizeX, uint32_t sizeY, int qp ) { return m_errScale[sizeX][sizeY][list][qp]; };  //!< get Error Scale Coefficent
   double  xGetErrScaleCoeff              ( const bool needsSqrt2, SizeType width, SizeType height, int qp, const int maxLog2TrDynamicRange, const int channelBitDepth, bool bTransformSkip);
   double& xGetErrScaleCoeffNoScalingList ( uint32_t list, uint32_t sizeX, uint32_t sizeY, int qp ) { return m_errScaleNoScalingList[sizeX][sizeY][list][qp]; };  //!< get Error Scale Coefficent

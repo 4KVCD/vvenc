@@ -607,8 +607,9 @@ void CuTree::initPicture( Picture* pic )
 
   // With CuTreePicStrength the analysis reads what the encoder codes: MCTF's filtered picture where MCTF filtered it.
   // On grain and sensor noise the originals make later pictures look poorly predicted from the key pictures, so the
-  // dependency of the keys, and with it their boost, came out too small.
-  const bool filtered = m_encCfg->m_cuTreePicScale > 0.0 && pic->getFilteredOrigBuffer().valid();
+  // dependency of the keys, and with it their boost, came out too small. The fork's TPL (VVENC_TG2_TPL) reads its
+  // temporally filtered pictures as well (src_ops_process.c 571, 597).
+  const bool filtered = ( m_encCfg->m_cuTreePicScale > 0.0 || m_encCfg->useTg2Tpl() ) && pic->getFilteredOrigBuffer().valid();
   xDownsample( filtered ? pic->getFilteredOrigBuffer() : pic->getOrigBuffer(), frame->lowRes[0] );
   for( int level = 1; level < NUM_LEVELS; level++ )
   {
@@ -1469,6 +1470,12 @@ void CuTree::xSetQpOffsets( const Frame& frame, Picture* pic ) const
   picShared->m_picQpOffsetNoPicStrength = frame.picQpOffset;
   picShared->m_noiseFloorQp    = -1;
   picShared->m_noiseFloorRaise = 0;
+  if( m_encCfg->useTg2Tpl() )
+  {
+    // the CTU offsets stay 0 (not empty: the picture has its QPs from this stage), the fork's rules set the QPs
+    xSetTg2TplQps( frame, pic );
+    return;
+  }
   if( m_blkWidth == 0 || m_blkHeight == 0 || ! frame.analysed )
   {
     // picture smaller than one analysis block, or not analysed: with CuTreePicStrength, which codes from the coding QP
@@ -1547,6 +1554,82 @@ void CuTree::xSetQpOffsets( const Frame& frame, Picture* pic ) const
   for( int& offset : picShared->m_ctuBimQpOffset ) offset -= mean;
   picShared->m_picAuxQpOffset += mean;
   picShared->m_picQpOffsetNoPicStrength += mean;
+}
+
+// Tune grain v2 probe VVENC_TG2_TPL: the fork's two uses of its TPL statistics, on this stage's dependency model.
+//
+// The fork (src_ops_process.c svt_aom_generate_r0beta) sums over the picture's blocks
+//   r0 = sum( recrf_dist ) / sum( recrf_dist + mc_dep_delta ),     mc_dep_delta = mc_dep_dist + lambda x mc_dep_rate,
+// the block's own coding distortion against what the later pictures owe it, and per 64x64 superblock the same ratio
+// rk, beta = r0 / rk. Here these are distRec and propDist + lambda x propRate: r0 = 1 / ( 1 + alpha_pic ) and
+// beta = ( 1 + alpha_block ) / ( 1 + alpha_pic ), xSetQpOffsets' quantities. From them
+//   - the picture QP (rc_crf_cqp.c 281-297; Tg2Probes.cpp tg2TplPicQpOffset), in place of the QP cascade and of
+//     CuTreePicStrength;
+//   - the QP offset of each 64x64 block in the lower temporal layers (rc_aq.c 571-603, initial_rc_process.c 744-761),
+//     in place of the CTU offsets of CuTreeStrength. Only beta is stored: the fork derives the offset from the block's
+//     quantizer after the variance boost (EncSlice::xInitTg2Picture).
+// How this model differs from the fork's TPL: it runs on half-resolution luma in 8x8 or 16x16 blocks (the fork: full
+// resolution, 16x16 blocks, 32x32 for sources of 720 lines and more at its faster TPL levels); its costs are of a
+// Hadamard transform coded at the QP cascade's QPs (the fork: its 16x16 DCT at the configured quantizer); it looks
+// CuTreeLookAheadGOPs GOPs ahead (the fork: the picture's GOP and the next one); it propagates with the lambda of the
+// pictures nothing depends on (the fork: with the picture's own).
+void CuTree::xSetTg2TplQps( const Frame& frame, Picture* pic ) const
+{
+  PicShared* picShared = pic->m_picShared;
+  picShared->m_picAuxQpOffset           = 0;
+  picShared->m_picQpOffsetNoPicStrength = 0;
+  picShared->m_tg2TplAnalysed           = false;
+  picShared->m_tg2TplBetas.clear();
+  if( m_blkWidth == 0 || m_blkHeight == 0 || ! frame.analysed )
+  {
+    return;   // the picture is coded at the QP cascade's QP
+  }
+
+  const auto blockDep = [&]( int idx ) { return frame.propDist[idx] + m_lambdaLeaf * frame.propRate[idx]; };
+  double picDep = 0.0, picDist = 0.0;
+  for( int idx = 0; idx < m_blkWidth * m_blkHeight; idx++ )
+  {
+    picDep  += blockDep( idx );
+    picDist += frame.distRec[idx];
+  }
+  const double alphaPic   = picDep / std::max( picDist, 1.0 );
+  const int    temporalId = pic->gopEntry->m_temporalId;
+  picShared->m_tg2TplAnalysed = true;
+  picShared->m_picAuxQpOffset = tg2TplPicQpOffset( 1.0 / ( 1.0 + alphaPic ), frame.isIntra, temporalId, m_encCfg->m_maxTLayer, m_encCfg->m_tg2.qpCompress );
+
+  if( temporalId > tg2TplMaxBlockQpLayer( m_encCfg->m_maxTLayer ) )
+  {
+    return;
+  }
+  // an analysis block covers 2 x m_blkSize samples of the picture
+  const int unitSize     = 1 << TG2_BLOCK_QP_UNIT_LOG2;
+  const int blksPerUnit  = std::max( 1, unitSize / ( 2 * m_blkSize ) );
+  const int unitsPerRow  = ( m_encCfg->m_PadSourceWidth  + unitSize - 1 ) / unitSize;
+  const int unitsPerCol  = ( m_encCfg->m_PadSourceHeight + unitSize - 1 ) / unitSize;
+  picShared->m_tg2TplUnitsPerRow = unitsPerRow;
+  picShared->m_tg2TplBetas.assign( size_t( unitsPerRow ) * unitsPerCol, 1.f );
+  for( int unitY = 0; unitY < unitsPerCol; unitY++ )
+  {
+    // units at the right and bottom edge may lie beyond the last full analysis block
+    const int by0 = std::min( unitY * blksPerUnit, m_blkHeight - 1 );
+    const int by1 = std::max( by0 + 1, std::min( ( unitY + 1 ) * blksPerUnit, m_blkHeight ) );
+    for( int unitX = 0; unitX < unitsPerRow; unitX++ )
+    {
+      const int bx0 = std::min( unitX * blksPerUnit, m_blkWidth - 1 );
+      const int bx1 = std::max( bx0 + 1, std::min( ( unitX + 1 ) * blksPerUnit, m_blkWidth ) );
+      double dep = 0.0, dist = 0.0;
+      for( int by = by0; by < by1; by++ )
+      {
+        for( int bx = bx0; bx < bx1; bx++ )
+        {
+          dep  += blockDep( by * m_blkWidth + bx );
+          dist += frame.distRec[by * m_blkWidth + bx];
+        }
+      }
+      const double alphaUnit = dep / std::max( dist, 1.0 );
+      picShared->m_tg2TplBetas[size_t( unitY ) * unitsPerRow + unitX] = float( ( 1.0 + alphaUnit ) / ( 1.0 + alphaPic ) );
+    }
+  }
 }
 
 } // namespace vvenc

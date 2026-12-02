@@ -393,6 +393,15 @@ void QuantRDOQ::setFlatScalingList(const int maxLog2TrDynamicRange[MAX_NUM_CH], 
   }
 }
 
+// tune grain v2 probe VVENC_TG2_QM: the tables of the quantizer that owns the picture's scaling lists
+void QuantRDOQ::adoptScalingListsOf( const Quant* owner )
+{
+  const QuantRDOQ* rdoq = dynamic_cast<const QuantRDOQ*>( owner );
+  CHECK( !rdoq, "The RDOQ cast must be successfull!" );
+  Quant::adoptScalingListsOf( owner );
+  xInitScalingList( rdoq );
+}
+
 /** initialization process of scaling list array
  */
 void QuantRDOQ::xInitScalingList( const QuantRDOQ* other )
@@ -449,7 +458,203 @@ void QuantRDOQ::xDestroyScalingList()
 }
 
 
+// ---------------------------------------------------------------------------------------------------------------------
+// Tune grain v2 probes (Tg2Probes.h): the quantization of a transform block in SVT-AV1-HDR's film-grain tune
+// (fork = Tritium, svt_aom_quantize_inv_quantize, full_loop.c 2016-2222), on the quantizers without dependent
+// quantization, which like AV1's quantize every coefficient on its own
+// ---------------------------------------------------------------------------------------------------------------------
+
+// the light rule's rate weight for chroma (full_loop.c 1285-1287: rweight 10 of 100)
+static const double TG2_LIGHT_RDOQ_RATE_WEIGHT = 0.1;
+// AV1 and VVC keep at most 32 coefficients along a side of a transform block
+static constexpr int TG2_MAX_CODED_SIDE = JVET_C0024_ZERO_OUT_TH;
+
+// The quantizer of a transform block: level = ( | coefficient | x scale + rounding ) >> shift, a level worth 1 << shift
+struct QuantRDOQ::Tg2QuantScale
+{
+  const int* scaleOfPos;   // with a scaling list: per coefficient; else nullptr
+  int        scale;        // without one
+  int        shift;
+  int        numScanPos;   // the scan positions that can hold a level (the 32 x 32 low frequencies; 8 or 16 with LFNST)
+
+  int     scaleAt( int blkPos )               const { return scaleOfPos ? scaleOfPos[blkPos] : scale; }
+  int64_t scaled ( TCoeff coeff, int blkPos ) const { return int64_t( abs( coeff ) ) * scaleAt( blkPos ); }
+  // the level nearest the coefficient, a tie going to the higher one
+  int64_t nearestLevel( TCoeff coeff, int blkPos ) const { return ( scaled( coeff, blkPos ) + ( int64_t( 1 ) << ( shift - 1 ) ) ) >> shift; }
+
+  Tg2QuantScale( QuantRDOQ& quant, const TransformUnit& tu, const ComponentID compID, const QpParam& cQP )
+  {
+    const CompArea& rect       = tu.blocks[compID];
+    const SPS&      sps        = *tu.cs->sps;
+    const bool      sqrt2Scale = TU::needsSqrt2Scale( tu, compID );
+    const bool      lfnst      = tu.cu->lfnstIdx > 0 && ( CU::isSepTree( *tu.cu ) ? true : isLuma( compID ) );
+    const bool      useList    = quant.getUseScalingList( rect.width, rect.height, false, lfnst );
+    const int       trShift    = getTransformShift( sps.bitDepths[toChannelType( compID )], rect.size(), sps.getMaxLog2TrDynamicRange() );
+    scale      = g_quantScales[sqrt2Scale ? 1 : 0][cQP.rem( false )];
+    scaleOfPos = useList ? quant.getQuantCoeff( getScalingListType( tu.cu->predMode, compID ), cQP.rem( false ), Log2( rect.width ), Log2( rect.height ) ) : nullptr;
+    shift      = QUANT_SHIFT + cQP.per( false ) + trShift - ( sqrt2Scale ? 1 : 0 );
+    const bool smallBlock = ( rect.width == 4 && rect.height == 4 ) || ( rect.width == 8 && rect.height == 8 );
+    numScanPos = lfnst ? ( smallBlock ? 8 : 16 )
+                       : std::min<int>( rect.width, TG2_MAX_CODED_SIDE ) * std::min<int>( rect.height, TG2_MAX_CODED_SIDE );
+  }
+};
+
+bool QuantRDOQ::xTg2QuantizesBlock( const TransformUnit& tu, const ComponentID compID ) const
+{
+  const Slice& slice = *tu.cs->slice;
+  return !slice.depQuantEnabled && !slice.signDataHidingEnabled && tu.mtsIdx[compID] != MTS_SKIP;
+}
+
+// Sharp-tx (fork: full_loop.c 1268-1293, sharp_tx 1 with delta QP present, luma only). The fork's RDOQ starts from levels
+// rounded to nearest (quantize_fp: round 64 / 128, 2071-2092) and may only lower a level. Sharp-tx runs it with a rate
+// weight of 0 (rdmult = ( 0 + 2 ) >> 2 = 0) and without the tests that trim the end of the block or drop the block
+// (927-935, 1174-1185): it lowers a level only where the lower one is strictly nearer the coefficient, and nearest
+// rounding leaves no such level. So the luma levels are those of nearest rounding, a tie going to the higher level.
+void QuantRDOQ::xTg2QuantByDistortion( TransformUnit& tu, const ComponentID compID, const CCoeffBuf& pSrc, TCoeff &uiAbsSum, const QpParam& cQP )
+{
+  const Tg2QuantScale      quantScale( *this, tu, compID, cQP );
+  const CoeffCodingContext cctx( tu, compID, false );
+  const int64_t            maxLevel = ( int64_t( 1 ) << tu.cs->sps->getMaxLog2TrDynamicRange() ) - 1;
+  CoeffSigBuf              levels   = tu.getCoeffs( compID );
+
+  levels.memset( 0 );
+  uiAbsSum = 0;
+  int lastScanPos = -1;
+  for( int scanPos = 0; scanPos < quantScale.numScanPos; scanPos++ )
+  {
+    const int     blkPos = cctx.blockPos( scanPos );
+    const TCoeff  coeff  = pSrc.buf[blkPos];
+    const int64_t level  = std::min( maxLevel, quantScale.nearestLevel( coeff, blkPos ) );
+    if( level != 0 )
+    {
+      levels.buf[blkPos] = TCoeffSig( coeff < 0 ? -level : level );
+      uiAbsSum          += TCoeff( level );
+      lastScanPos        = scanPos;
+    }
+  }
+  tu.lastPos[compID] = lastScanPos;
+}
+
+// The fork's test for light RDOQ (full_loop.c 2158-2170), on the levels of nearest rounding as there: the DC level
+// within +-1 and the last level in the first sixteenth of the scan, or the DC level within +-4 and nothing after it.
+bool QuantRDOQ::xTg2IsNearFlatChroma( const TransformUnit& tu, const ComponentID compID, const CCoeffBuf& pSrc, const QpParam& cQP )
+{
+  const Tg2QuantScale      quantScale( *this, tu, compID, cQP );
+  const CoeffCodingContext cctx( tu, compID, false );
+  const CompArea&          rect      = tu.blocks[compID];
+  const int                numCoeffs = std::min<int>( rect.width, TG2_MAX_CODED_SIDE ) * std::min<int>( rect.height, TG2_MAX_CODED_SIDE );
+
+  int numToLast = quantScale.numScanPos;   // AV1's eob
+  while( numToLast > 0 && quantScale.nearestLevel( pSrc.buf[cctx.blockPos( numToLast - 1 )], cctx.blockPos( numToLast - 1 ) ) == 0 )
+  {
+    numToLast--;
+  }
+  const int64_t dcLevel = quantScale.nearestLevel( pSrc.buf[0], 0 );
+  return numToLast > 0 && ( ( dcLevel <= 1 && numToLast <= numCoeffs / 16 ) || ( dcLevel <= 4 && numToLast <= 1 ) );
+}
+
+// Noise normalization (fork: svt_av1_perform_noise_normalization, full_loop.c 1888-1998; luma blocks other than 4x4 that
+// hold a level). In a block with levels beyond the DC, one AC level that was rounded down is raised by 1 where the
+// raised level is at least threshold / 16 of a quantizer step nearer the coefficient than a full step away: the last
+// such level in scan order. In a block with only a DC level, one zeroed AC coefficient of the first sixteenth of the
+// scan is given a level of 1 by the same test: the one the level lands nearest. The fork measures on its dequantized
+// integers; here on | coefficient | x scale, where a level is worth 1 << shift.
+// The fork runs it in its final encode pass only, after the mode decision; VVenC quantizes once, so the levels the
+// decisions see are the normalized ones.
+void QuantRDOQ::xTg2NormalizeNoise( TransformUnit& tu, const ComponentID compID, const CCoeffBuf& pSrc, TCoeff &uiAbsSum, const QpParam& cQP )
+{
+  const CompArea& rect = tu.blocks[compID];
+  if( rect.width == 4 && rect.height == 4 )
+  {
+    return;
+  }
+  const Tg2QuantScale      quantScale( *this, tu, compID, cQP );
+  const CoeffCodingContext cctx( tu, compID, false );
+  CoeffSigBuf              levels      = tu.getCoeffs( compID );
+  const int                numToLast   = tu.lastPos[compID] + 1;   // AV1's eob
+  const int                threshold16 = tg2NoiseNormThreshold16( m_tg2Tools.noiseNorm );
+  const int64_t            step        = int64_t( 1 ) << quantScale.shift;
+  // how far the level above absLevel is from the coefficient, and whether raising to it passes the fork's test
+  const auto gapToRaisedLevel = [&]( int blkPos, int64_t absLevel )
+  {
+    return std::abs( ( ( absLevel + 1 ) << quantScale.shift ) - quantScale.scaled( pSrc.buf[blkPos], blkPos ) );
+  };
+  const auto passes = [&]( int64_t gap ) { return ( ( step - gap ) * 16 ) / step >= threshold16; };
+
+  int bestScanPos = -1;
+  if( numToLast > 1 )
+  {
+    for( int scanPos = 1; scanPos < numToLast; scanPos++ )
+    {
+      const int     blkPos      = cctx.blockPos( scanPos );
+      const int64_t absLevel    = abs( levels.buf[blkPos] );
+      const bool    roundedDown = quantScale.scaled( pSrc.buf[blkPos], blkPos ) > ( absLevel << quantScale.shift );
+      if( absLevel != 0 && roundedDown && passes( gapToRaisedLevel( blkPos, absLevel ) ) )
+      {
+        bestScanPos = scanPos;
+      }
+    }
+  }
+  else if( numToLast == 1 )
+  {
+    const int numCoeffs = std::min<int>( rect.width, TG2_MAX_CODED_SIDE ) * std::min<int>( rect.height, TG2_MAX_CODED_SIDE );
+    double    bestGap   = std::numeric_limits<double>::max();   // in coefficient units, as the fork compares it
+    for( int scanPos = 1; scanPos < std::min( numCoeffs / 16, quantScale.numScanPos ); scanPos++ )
+    {
+      const int blkPos = cctx.blockPos( scanPos );
+      if( levels.buf[blkPos] == 0 && pSrc.buf[blkPos] != 0 )
+      {
+        const int64_t gap        = gapToRaisedLevel( blkPos, 0 );
+        const double  gapInCoeff = double( gap ) / quantScale.scaleAt( blkPos );
+        if( passes( gap ) && gapInCoeff < bestGap )
+        {
+          bestGap     = gapInCoeff;
+          bestScanPos = scanPos;
+        }
+      }
+    }
+  }
+  if( bestScanPos > 0 )
+  {
+    const int blkPos = cctx.blockPos( bestScanPos );
+    levels.buf[blkPos] = TCoeffSig( levels.buf[blkPos] + ( pSrc.buf[blkPos] < 0 ? -1 : 1 ) );
+    uiAbsSum          += 1;
+    tu.lastPos[compID] = std::max<int>( tu.lastPos[compID], bestScanPos );
+  }
+}
+
 void QuantRDOQ::quant(TransformUnit& tu, const ComponentID compID, const CCoeffBuf& pSrc, TCoeff &uiAbsSum, const QpParam& cQP, const Ctx& ctx)
+{
+  if( !m_tg2Tools.changeLevels() || !xTg2QuantizesBlock( tu, compID ) )
+  {
+    xQuantRdoqOrPlain( tu, compID, pSrc, uiAbsSum, cQP, ctx );
+    return;
+  }
+  // tune grain v2 probes
+  if( m_tg2Tools.sharpTx > 0 && isLuma( compID ) )
+  {
+    xTg2QuantByDistortion( tu, compID, pSrc, uiAbsSum, cQP );
+  }
+  else
+  {
+    // Chroma keeps its RDOQ. Light RDOQ (light_rdoq 1; full_loop.c 2158-2175, 1285-1287): a rate weight of 10 % for a
+    // chroma block that is nearly flat before the rate-distortion pass. The fork applies it in its final encode pass
+    // only; VVenC quantizes once, so every chroma quantization takes it.
+    const double lambda = m_dLambda;
+    if( m_tg2Tools.sharpTx == 2 && isChroma( compID ) && xTg2IsNearFlatChroma( tu, compID, pSrc, cQP ) )
+    {
+      m_dLambda = lambda * TG2_LIGHT_RDOQ_RATE_WEIGHT;
+    }
+    xQuantRdoqOrPlain( tu, compID, pSrc, uiAbsSum, cQP, ctx );
+    m_dLambda = lambda;
+  }
+  if( m_tg2Tools.noiseNorm > 0 && isLuma( compID ) && uiAbsSum > 0 )
+  {
+    xTg2NormalizeNoise( tu, compID, pSrc, uiAbsSum, cQP );
+  }
+}
+
+void QuantRDOQ::xQuantRdoqOrPlain(TransformUnit& tu, const ComponentID compID, const CCoeffBuf& pSrc, TCoeff &uiAbsSum, const QpParam& cQP, const Ctx& ctx)
 {
   const CompArea& rect       = tu.blocks[compID];
   const uint32_t uiWidth     = rect.width;

@@ -51,6 +51,7 @@ POSSIBILITY OF SUCH DAMAGE.
 #include "Rom.h"
 #include "Picture.h"
 #include "UnitPartitioner.h"
+#include "UnitTools.h"
 #include "SearchSpaceCounter.h"
 
 
@@ -659,6 +660,260 @@ int64_t RdCost::getPsyDiff( const Picture& pic, const CompArea& area, const CPel
 Distortion RdCost::getPsyDistortion( int64_t psyDiff ) const
 {
   return Distortion( m_psyStrength * sqrt( m_dLambda ) * double( psyDiff ) + 0.5 );
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Tune grain v2 DEV probes: AC bias and TX bias of SVT-AV1-HDR's film-grain tune (fork = Tritium, C:/w/ref/tritium)
+// ---------------------------------------------------------------------------------------------------------------------
+
+void RdCost::setTg2Slice( const Tg2Probes& probes, bool intraSlice, int temporalId )
+{
+  m_tg2AcBias     = probes.acBias > 0.0 ? tg2EffectiveAcBias( probes.acBias, intraSlice, temporalId ) : 0.0;
+  // complex-hvs: Tritium's first-stage strengths (1), or Essential's, the full-RD ones (2: its product_coding_loop.c 1021,
+  // 1175, 1333 call get_effective_ac_bias)
+  m_tg2AcBiasFast = probes.acBias <= 0.0      ? 0.0
+                  : probes.acBiasFast == 2 ? tg2EffectiveAcBias    ( probes.acBias, intraSlice, temporalId )
+                  : probes.acBiasFast == 1 ? tg2EffectiveAcBiasFast( probes.acBias, intraSlice, temporalId ) : 0.0;
+  m_tg2AcRate     = probes.acRate ? m_tg2AcBias : 0.0;
+  m_tg2TxBias     = probes.txBias;
+  m_tg2TxBiasLevel = probes.txBiasLevel;
+  // Essential's first stage measures the plain SSE (no TX-bias facade), and the fork's tx-bias levels above 1 have no
+  // prediction-mode factor to rank there
+  m_tg2TxBiasFast = probes.acBiasFast != 2 && probes.txBiasLevel == 1;
+  m_tg2TemporalId = temporalId;
+}
+
+// The AC energy of the 8x8 block a (+ b): the fork's highbd_psy_energy_8x8_c (ac_bias.c 89-95), the L1 norm of the
+// unnormalized Hadamard transform and its DC, each a quarter, rounded
+static int tg2Energy8x8( const Pel* a, ptrdiff_t aStride, const Pel* b, ptrdiff_t bStride )
+{
+  int blk[64];
+  for( int y = 0; y < 8; y++ )
+    for( int x = 0; x < 8; x++ )
+      blk[y * 8 + x] = a[y * aStride + x] + ( b ? b[y * bStride + x] : 0 );
+  psyHadamard( blk, 8 );
+  int satd = 0;
+  for( int i = 0; i < 64; i++ )
+    satd += std::abs( blk[i] );
+  return ( ( satd + 2 ) >> 2 ) - ( ( blk[0] + 2 ) >> 2 );
+}
+
+// The AC energy of the 4x4 block a (+ b): the fork's highbd_psy_energy_4x4_c (ac_bias.c 81-87). Its 4x4 Hadamard
+// (C_DEFAULT/picture_operators_c.c 76-118) halves the first butterfly of each pass, rounding down, so psyHadamard's
+// coefficients / 4 would differ in the last bit: the transform is written out here.
+static int tg2Energy4x4( const Pel* a, ptrdiff_t aStride, const Pel* b, ptrdiff_t bStride )
+{
+  const auto halvedButterflies = []( const int in[4], int out[4] )
+  {
+    const int b0 = ( in[0] + in[1] ) >> 1;
+    const int b1 = ( in[0] - in[1] ) >> 1;
+    const int b2 = ( in[2] + in[3] ) >> 1;
+    const int b3 = ( in[2] - in[3] ) >> 1;
+    out[0] = b0 + b2;
+    out[1] = b1 + b3;
+    out[2] = b0 - b2;
+    out[3] = b1 - b3;
+  };
+  int firstPass[4][4];   // [column][coefficient]
+  for( int x = 0; x < 4; x++ )
+  {
+    int column[4];
+    for( int y = 0; y < 4; y++ )
+      column[y] = a[y * aStride + x] + ( b ? b[y * bStride + x] : 0 );
+    halvedButterflies( column, firstPass[x] );
+  }
+  int satd = 0, dc = 0;
+  for( int k = 0; k < 4; k++ )
+  {
+    const int row[4] = { firstPass[0][k], firstPass[1][k], firstPass[2][k], firstPass[3][k] };
+    int coef[4];
+    halvedButterflies( row, coef );
+    for( int i = 0; i < 4; i++ )
+      satd += std::abs( coef[i] );
+    if( k == 0 )
+      dc = coef[0];
+  }
+  return ( satd << 1 ) - dc;
+}
+
+// The fork's svt_psy_distortion_hbd_c (ac_bias.c 98-124): 8x8 tiles where the block is at least 8 wide and high, 4x4 tiles
+// otherwise; the sum is x 4 at high bit depth ("scaled to approximately match equivalent 8-bit strengths"). VVenC codes
+// every source at an internal bit depth of 10 (vvencCfg.cpp 401), so the high-bit-depth rule holds for all of them.
+// Blocks under 4 wide or high (ISP slivers, 2xN chroma), which AV1 does not have, get no term.
+int64_t RdCost::getTg2EnergyGap( const CPelBuf& org, const CPelBuf& rec, const CPelBuf& resi )
+{
+  const int width = org.width, height = org.height;
+  if( width < 4 || height < 4 )
+  {
+    return 0;
+  }
+  const int  tile   = width >= 8 && height >= 8 ? 8 : 4;
+  const auto energy = tile == 8 ? tg2Energy8x8 : tg2Energy4x4;
+  int64_t energyGap = 0;
+  for( int y = 0; y + tile <= height; y += tile )
+  {
+    for( int x = 0; x + tile <= width; x += tile )
+    {
+      const int orgEnergy = energy( org.bufAt( x, y ), org.stride, nullptr, 0 );
+      const int recEnergy = energy( rec.bufAt( x, y ), rec.stride, resi.buf ? resi.bufAt( x, y ) : nullptr, resi.stride );
+      energyGap += std::abs( orgEnergy - recEnergy );
+    }
+  }
+  return energyGap << 2;
+}
+
+// AC bias in the full-RD distortion: the fork's get_svt_psy_full_dist (ac_bias.c 130-142), llrint( energy gap x AC bias ).
+//
+// UNITS. The fork adds the term to the block's sample SSE at the mode decision's bit depth, with no lambda, before the
+// shift both share (full_loop.c 2771-2820: SSE + term, then << 4), and its RD cost is
+//   RDCOST = ( rate x lambda + 256 ) >> 9  +  distortion << 7      (rd_cost.h 34-38; AV1_PROB_COST_SHIFT 9: 512 rate units per bit)
+//          = 2048 x [ ( SSE + term ) + bits x lambda / 2048 ].
+// So the term is in units of the SSE of the 10-bit samples: at 10 bit both are 16 times their 8-bit values (the energy
+// gap is 4 times as large and is multiplied by 4, ac_bias.c 122-123), so the ratio term : SSE is the 8-bit one.
+// VVenC: cost = SSE x 2^15 / lambda + fracBits (RdCost.h calcRdCost; 2^15 fractional bits per bit), SSE of the internal
+// 10-bit samples with no further scaling (TypeDef.h 169: DISTORTION_PRECISION_ADJUSTMENT is 0; getDistPart above),
+// = ( 2^15 / lambda ) x [ ( SSE ) + bits x lambda ].
+// Both costs are a sum of 10-bit SSE units and bits x the encoder's own lambda, so the term goes into VVenC's distortion
+// unchanged: the ratio term : SSE is exactly the fork's, and term : rate follows from each encoder's lambda per bit
+// (the fork's lambda / 2048 against VVenC's lambda), which is the SSE : rate ratio the encoders already have.
+// Chroma: VVenC weighs a chroma block's SSE by m_distortionWeight (getDistPart); the term gets the same weight, which
+// keeps term : SSE within the component.
+Distortion RdCost::xTg2AcBiasDist( const CPelBuf& org, const CPelBuf& rec, const CPelBuf& resi, ComponentID compID, double acBias ) const
+{
+  if( acBias <= 0.0 )
+  {
+    return 0;
+  }
+  const double term = double( std::llrint( double( getTg2EnergyGap( org, rec, resi ) ) * acBias ) );
+  return Distortion( isChroma( compID ) ? m_distortionWeight[compID] * term : term );
+}
+
+// TX bias 1, the parts that run in the fork's film-grain tune (pic_operators.c 276-351, the same on the transform-domain
+// distortion 182-273; enc_inter_prediction.c 2310-2321), applied to the SSE before the AC-bias term is added, as there.
+// Integer arithmetic as the fork's.
+//   intra blocks:  x 9/8, 10/8, 11/8, 12/8 at temporal layers 2, 3, 4, 5 and above; then x 3/2 for a 64x64 transform
+//                  block, x 17/16 for one of at most 32x32 samples (the transform block's size, chroma's own).
+//   inter blocks:  x 5/4 for bi-prediction, with equal weights (AV1's COMPOUND_AVERAGE) or BCW's unequal ones
+//                  (COMPOUND_DISTWTD), CIIP on a bi-predicted merge candidate included.
+//                  CIIP (inter-intra) x 5/4 and GPM x 9/8 only with VVENC_TG2_TXBIAS=1: the fork's code has the inter-intra
+//                  factor under is_inter_compound_mode, where AV1 allows no inter-intra, so it never runs there; and its
+//                  x 9/8 is for COMPOUND_DIFFWTD, while GPM is the counterpart of COMPOUND_WEDGE, which it leaves alone.
+//                  VVENC_TG2_TXBIAS=2 follows the code as it runs.
+//                  x 5/4 for the half-sample smoothing filter (cu.imv == IMV_HPEL, AMVR's or a merge candidate's): the
+//                  fork multiplies the cost of AV1's regular filter by 0.80 in its filter search, 1 / 0.80 on the smooth
+//                  one is the same order of the two. Here it is on the distortion of the CU's full-RD cost, which is
+//                  where VVenC chooses the filter. AV1's sharp filter ( x 0.75 ) has no VVC counterpart.
+// Not ported: the DC / SMOOTH intra-mode factors (they run only with AC bias off).
+// The fork's --tx-bias level L (Essential pic_operators.c 252-325, enc_inter_prediction.c 2213-2222): the layer factors,
+// the factor of small intra blocks and the inter-mode factors only at L 1 (265, 318), the intra 64x64 factor at L 1 and 2
+// (313-317), the smooth-filter factor at every level.
+Distortion RdCost::scaleTg2TxBias( Distortion sse, const CodingUnit& cu, const CompArea& block ) const
+{
+  if( m_tg2TxBias == 0 )
+  {
+    return sse;
+  }
+  const bool level1 = m_tg2TxBiasLevel == 1;
+  if( CU::isIntra( cu ) )
+  {
+    if( m_tg2TemporalId >= 2 && level1 )
+    {
+      static const int eighthsOfLayer[] = { 8, 8, 9, 10, 11, 12 };
+      sse = ( sse * eighthsOfLayer[std::min( m_tg2TemporalId, 5 )] ) / 8;
+    }
+    if( block.width == 64 && block.height == 64 )
+    {
+      if( m_tg2TxBiasLevel <= 2 )
+      {
+        sse = ( sse * 3 ) / 2;
+      }
+    }
+    else if( block.width * block.height <= 32 * 32 && level1 )
+    {
+      sse = ( sse * 17 ) / 16;
+    }
+  }
+  else if( CU::isInter( cu ) )
+  {
+    const bool asBrief = m_tg2TxBias == 1;
+    if( level1 )
+    {
+      if( cu.geo )
+      {
+        if( asBrief )
+        {
+          sse = ( sse * 9 ) / 8;
+        }
+      }
+      else if( cu.interDir == 3 || ( cu.ciip && asBrief ) )
+      {
+        sse = ( sse * 5 ) / 4;
+      }
+    }
+    if( cu.imv == IMV_HPEL )
+    {
+      sse = ( sse * 5 ) / 4;
+    }
+  }
+  return sse;
+}
+
+Distortion RdCost::getTg2Dist( Distortion sse, const CodingUnit& cu, const CompArea& block, const CPelBuf& org, const CPelBuf& rec, const CPelBuf& resi ) const
+{
+  return scaleTg2TxBias( sse, cu, block ) + xTg2AcBiasDist( org, rec, resi, block.compID, m_tg2AcBias );
+}
+
+// AC bias in the first, SATD-based stage (VVENC_TG2_ACBIAS_FAST). The fork's tune makes SVT's first stage SSE-based
+// (complex-hvs, enc_mode_config.c 9531), and that stage adds the term with its own strengths (product_coding_loop.c
+// 1053, 1254, 1420). VVenC's first stages rank by SATD + sadLambda x bits, where sadLambda is about sqrt( lambda ): a
+// term of the SSE-domain cost D + lambda x bits weighs the same against the bits there when it is x sadLambda / lambda.
+double RdCost::getTg2AcBiasFastCost( const CPelBuf& org, const CPelBuf& pred, double sadLambda ) const
+{
+  return double( xTg2AcBiasDist( org, pred, CPelBuf(), COMP_Y, m_tg2AcBiasFast ) ) * sadLambda / m_dLambda;
+}
+
+// TX bias in the first stage. With complex-hvs the fork's first stage measures the candidate's SSE through the same
+// facade as the full RD (product_coding_loop.c 1040-1052, 1242-1253, 1408-1419: svt_spatial_full_distortion_kernel_facade),
+// so a compound candidate's SSE is x 5/4 there too, before the AC-bias term is added. In VVenC's SATD list: the SSE the
+// factor adds, weighed against the bits as getTg2AcBiasFastCost weighs the AC-bias term. Only the merge list mixes
+// candidates with different factors (the candidates of an intra list all carry the same); the interpolation-filter
+// factor is not part of the facade. Not with Essential's first stage, which has no facade, nor at tx-bias levels above
+// 1, which have no inter-mode factor (m_tg2TxBiasFast).
+double RdCost::getTg2TxBiasFastCost( const CodingUnit& cu, const CPelBuf& org, const CPelBuf& pred, int bitDepth, double sadLambda )
+{
+  if( m_tg2TxBias == 0 || !m_tg2TxBiasFast || !CU::isInter( cu ) )
+  {
+    return 0.0;
+  }
+  const bool asBrief = m_tg2TxBias == 1;
+  const int  eighths = cu.geo ? ( asBrief ? 9 : 8 ) : ( cu.interDir == 3 || ( cu.ciip && asBrief ) ) ? 10 : 8;   // as scaleTg2TxBias
+  if( eighths == 8 )
+  {
+    return 0.0;
+  }
+  const Distortion sse = getDistPart( org, pred, bitDepth, COMP_Y, DF_SSE );
+  return double( ( sse * eighths ) / 8 - sse ) * sadLambda / m_dLambda;
+}
+
+// The fork's rate credit svt_psy_adjust_rate_light (ac_bias.c 154-175; ablation only: SVT runs it only in its coarse and
+// light passes, product_coding_loop.c 4699, 6042): the block's coefficient bits less AC bias x 100 x the sum of its
+// dequantized AC coefficients' magnitudes, in SVT's rate units of 512 per bit, kept above zero. AV1's coefficients are 8
+// times an orthonormal transform's in 8-bit sample units, where a level is worth the quantizer step 2^( ( QP - 4 ) / 6 ):
+// the sum is taken as 8 x step x the sum of the levels (dependent quantization reconstructs a level up to half a step
+// lower; not followed here).
+uint64_t RdCost::applyTg2AcRate( uint64_t fracBits, const TransformUnit& tu ) const
+{
+  const CompArea&  area   = tu.blocks[COMP_Y];
+  const TCoeffSig* levels = tu.getCoeffs( COMP_Y ).buf;
+  int64_t sumLevels = 0;
+  for( uint32_t i = 1; i < area.width * area.height; i++ )   // not the DC
+  {
+    sumLevels += std::abs( levels[i] );
+  }
+  const double   energy      = 8.0 * pow( 2.0, ( tu.cu->qp - 4 ) / 6.0 ) * double( sumLevels );
+  const double   svtUnits    = double( int64_t( energy * m_tg2AcRate * 100.0 ) );
+  const uint64_t creditBits  = uint64_t( svtUnits * double( 1 << SCALE_BITS ) / 512.0 );
+  return fracBits > creditBits ? fracBits - creditBits : std::min<uint64_t>( fracBits, 1 );
 }
 
 // getPsyDistortion's sum over the blocks in every case: ISP slivers, areas off the tables' grid, pictures without tables

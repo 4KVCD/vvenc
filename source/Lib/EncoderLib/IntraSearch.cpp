@@ -404,6 +404,10 @@ void IntraSearch::xEstimateLumaRdModeList(int& numModesForFullRD,
         const uint64_t fracModeBits = fracModeBitsOfClass( lumaModeBitsClass( mode, mpmLst ) );
 
         double cost = ( double ) minSadHad + ( double ) fracModeBits * sqrtLambdaForFirstPass;
+        if( m_pcRdCost->useTg2AcBiasFast() )   // tune grain v2 probe: the AC-bias term in the SATD ranking
+        {
+          cost += m_pcRdCost->getTg2AcBiasFastCost( piOrg, piPred, m_pcRdCost->getMotionLambda() );
+        }
         DTRACE( g_trace_ctx, D_INTRA_COST, "IntraHAD: %u, %llu, %f (%d)\n", minSadHad, fracModeBits, cost, mode );
 
         int insertPos = -1;
@@ -457,6 +461,10 @@ void IntraSearch::xEstimateLumaRdModeList(int& numModesForFullRD,
         m_CABACEstimator->getCtx() = SubCtx(CtxSet(Ctx::IntraLumaMpmFlag(), intra_ctx_size), ctxStartIntraCtx);
 
         double cost = (double) minSadHad + (double) fracModeBits * sqrtLambdaForFirstPass;
+        if( m_pcRdCost->useTg2AcBiasFast() )   // tune grain v2 probe: the AC-bias term in the SATD ranking
+        {
+          cost += m_pcRdCost->getTg2AcBiasFastCost( piOrg, piPred, m_pcRdCost->getMotionLambda() );
+        }
 //        DTRACE(g_trace_ctx, D_INTRA_COST, "IntraMRL: %u, %llu, %f (%d)\n", minSadHad, fracModeBits, cost, cu.intraDir[0]);
 
         int insertPos = -1;
@@ -500,6 +508,10 @@ void IntraSearch::xEstimateLumaRdModeList(int& numModesForFullRD,
       const uint64_t fracModeBits = fracModeBitsOfClass( mipModeBitsClass( uiMode, transpOff ) );
 
       double cost = double(minSadHad) + double(fracModeBits) * sqrtLambdaForFirstPass;
+      if( m_pcRdCost->useTg2AcBiasFast() )   // tune grain v2 probe: the AC-bias term in the SATD ranking
+      {
+        cost += m_pcRdCost->getTg2AcBiasFastCost( piOrg, piPred, m_pcRdCost->getMotionLambda() );
+      }
       mipHadCost[uiModeFull] = cost;
       DTRACE(g_trace_ctx, D_INTRA_COST, "IntraMIP: %u, %llu, %f (%d)\n", minSadHad, fracModeBits, cost, uiModeFull);
 
@@ -1705,7 +1717,11 @@ void IntraSearch::xIntraCodingTUBlock(TransformUnit &tu, const ComponentID compI
 
 
   //===== update distortion =====
-  ruiDist += m_pcRdCost->getDistPart( piOrg, piReco, bitDepth, compID, DF_SSE );
+  // tune grain v2 probes: every intra decision of luma and chroma reads this distortion, so the TX-bias factors and the
+  // AC-bias term of the reconstructed block go in here (the fork: full_loop.c 2756-2820 and the luma loops)
+  const bool tg2Dist = m_pcRdCost->useTg2Dist();
+  Distortion dist    = m_pcRdCost->getDistPart( piOrg, piReco, bitDepth, compID, DF_SSE );
+  ruiDist += tg2Dist ? m_pcRdCost->getTg2Dist( dist, cu, area, piOrg, piReco ) : dist;
   if( m_pcRdCost->usePsy() && compID == COMP_Y )   // every intra decision (mode RD, MTS, LFNST, ISP) reads this distortion
   {
     ruiDist += m_pcRdCost->getPsyDistortion( *cs.picture, area, piReco, bitDepth );
@@ -1714,8 +1730,41 @@ void IntraSearch::xIntraCodingTUBlock(TransformUnit &tu, const ComponentID compI
   {
     CPelBuf         crOrg  = cs.getOrgBuf  ( COMP_Cr );
     PelBuf          crReco = cs.getRecoBuf ( COMP_Cr );
-    ruiDist += m_pcRdCost->getDistPart( crOrg, crReco, bitDepth, COMP_Cr, DF_SSE );
+    dist     = m_pcRdCost->getDistPart( crOrg, crReco, bitDepth, COMP_Cr, DF_SSE );
+    ruiDist += tg2Dist ? m_pcRdCost->getTg2Dist( dist, cu, tu.blocks[COMP_Cr], crOrg, crReco ) : dist;
   }
+}
+
+// Tune grain v2 probes on the bits of a luma transform block after its RD trial: the rate credit (VVENC_TG2_ACRATE), and
+// the dump of one full-RD luma decision of an I picture (VVENC_TG2_DUMP), for the check of the ratio AC-bias term :
+// SSE : rate against the fork's: the first luma block tried at the top-left sample of the CTU that holds the picture's
+// centre (the picture's corner may lie in a black bar; the first picture coded is not always POC 0). Only the thread
+// that codes that CTU gets there, so an encode with one I picture prints one line.
+uint64_t IntraSearch::xTg2LumaFracBits( const TransformUnit& tu, uint64_t fracBits, Distortion dist )
+{
+  if( m_pcRdCost->useTg2AcRate() && TU::getCbf( tu, COMP_Y ) )
+  {
+    fracBits = m_pcRdCost->applyTg2AcRate( fracBits, tu );
+  }
+  const CompArea&        area    = tu.Y();
+  const CodingStructure& cs      = *tu.cs;
+  const int              ctuMask = ~int( cs.pcv->maxCUSize - 1 );
+  const Position         dumpPos( int( cs.pps->picWidthInLumaSamples / 2 ) & ctuMask, int( cs.pps->picHeightInLumaSamples / 2 ) & ctuMask );
+  if( m_pcEncCfg->m_tg2.dump && !m_tg2Dumped && cs.slice->isIntra() && area.pos() == dumpPos )
+  {
+    m_tg2Dumped = true;
+    const CPelBuf          org  = cs.getOrgBuf( area );
+    const CPelBuf          reco = cs.getRecoBuf( area );
+    const Distortion       sse  = m_pcRdCost->getDistPart( org, reco, cs.sps->bitDepths[CH_L], COMP_Y, DF_SSE );
+    const Distortion       term = m_pcRdCost->getTg2AcBiasDist( org, reco, CPelBuf(), COMP_Y );
+    fprintf( stderr, "TG2 dump: POC %d luma %ux%u at (%d,%d) intra, QP %d, lambda %.4f: SSE %llu, SSE with TX bias %llu, energy gap (x4) %lld, "
+                     "AC-bias term %llu, distortion %llu, rate %.3f bits, cost in SSE units %.2f\n",
+             cs.slice->poc, area.width, area.height, area.x, area.y, int( tu.cu->qp ), m_pcRdCost->getLambda(), ( unsigned long long ) sse,
+             ( unsigned long long ) m_pcRdCost->scaleTg2TxBias( sse, *tu.cu, area ), ( long long ) RdCost::getTg2EnergyGap( org, reco, CPelBuf() ),
+             ( unsigned long long ) term, ( unsigned long long ) dist, double( fracBits ) / double( 1 << SCALE_BITS ),
+             double( dist ) + m_pcRdCost->getLambda() * double( fracBits ) / double( 1 << SCALE_BITS ) );
+  }
+  return fracBits;
 }
 
 void IntraSearch::xIntraCodingLumaQT(CodingStructure& cs, Partitioner& partitioner, PelUnitBuf* predBuf, const double bestCostSoFar, int numMode, bool disableMTS, const Ctx& ctxStart)
@@ -1983,6 +2032,10 @@ void IntraSearch::xIntraCodingLumaQT(CodingStructure& cs, Partitioner& partition
           m_ispTestedModes[0].IspType      = TU_NO_ISP;
           m_ispTestedModes[0].subTuCounter = -1;
           singleTmpFracBits = xGetIntraFracBitsQT(cs, partitioner, true, &cuCtx);
+          if( m_pcRdCost->useTg2AcRate() || m_pcEncCfg->m_tg2.dump )
+          {
+            singleTmpFracBits = xTg2LumaFracBits( tu, singleTmpFracBits, singleDistTmpLuma );
+          }
 
           if (tu.mtsIdx[COMP_Y] > MTS_SKIP)
           {
@@ -2188,6 +2241,10 @@ void IntraSearch::xIntraCodingLumaQT(CodingStructure& cs, Partitioner& partition
       m_ispTestedModes[0].IspType = TU_NO_ISP;
       m_ispTestedModes[0].subTuCounter = -1;
       singleFracBits = xGetIntraFracBitsQT(cs, partitioner, true);
+      if( m_pcRdCost->useTg2AcRate() || m_pcEncCfg->m_tg2.dump )
+      {
+        singleFracBits = xTg2LumaFracBits( tu, singleFracBits, singleDistLuma );
+      }
       dSingleCost = m_pcRdCost->calcRdCost(singleFracBits, singleDistLuma);
       xKeepLumaResiOfTrial( cu, tu );
     }

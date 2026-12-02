@@ -77,6 +77,14 @@ public:
   bool             m_capIntraQp;      // CuTreePicStrength: an I picture at a change of content, see CuTree::xSetQpOffsets
   int              m_noiseFloorRaise; // at most this many QP up: the decrease the dependency model gave the picture
   int              m_picQpOffsetNoPicStrength; // CuTreePicStrength: m_picAuxQpOffset without it, for the chroma QP (EncSlice::xInitSliceLambdaQP)
+  // Tune grain v2 probe VVENC_TG2_TPL (CuTree::xSetTg2TplQps): the picture was analysed, and m_picAuxQpOffset is its QP
+  // against the QP of the pictures nothing depends on (EncSlice::xGetQPForPicture); the dependency of each 64x64 block
+  // against the picture's (beta), m_tg2TplUnitsPerRow per row, empty in the temporal layers without block QPs
+  bool               m_tg2TplAnalysed = false;
+  std::vector<float> m_tg2TplBetas;
+  int                m_tg2TplUnitsPerRow = 0;
+  // Tune film probe VVENC_TG2_NOISE (MCTF::filter): the fork's noisy-picture gate
+  bool               m_tg2Noisy = false;
 
 private:
   PelStorage       m_origBuf;
@@ -229,6 +237,10 @@ public:
     m_capIntraQp     = false;
     m_noiseFloorRaise = 0;
     m_picQpOffsetNoPicStrength = 0;
+    m_tg2TplAnalysed = false;
+    m_tg2TplBetas.clear();
+    m_tg2TplUnitsPerRow = 0;
+    m_tg2Noisy = false;
     std::fill_n( m_prevShared, NUM_QPA_PREV_FRAMES, nullptr );
     std::fill_n( m_minNoiseLevels, QPA_MAX_NOISE_LEVELS, 255u );
     m_gopEntry.setDefaultGOPEntry();

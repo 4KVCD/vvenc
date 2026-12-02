@@ -1297,13 +1297,46 @@ bool EncModeCtrl::useModeResult( const EncTestMode& encTestmode, CodingStructure
   return xKeepIfBest( encTestmode, tempCS, useEDO );
 }
 
+// Tune film probes VVENC_TG2_UNIPRED and VVENC_TG2_IFS: the factor on the cost of a CU of a noisy picture, the fork's
+// uni_psy_bias for a single-reference candidate (md_process.c 29-33, mode_decision.c 3976-3980) times its
+// ifs_smooth_bias for the smooth interpolation filter, here the half-sample filter (enc_inter_prediction.c 2113-2116,
+// 2207-2211)
+static double tg2CostFactor( const CodingUnit& cu, const Picture& pic )
+{
+  if( !CU::isInter( cu ) )
+  {
+    return 1.0;
+  }
+  const int uniPredBias = !cu.geo && cu.interDir != 3 ? pic.tg2UniPredBias : 100;
+  const int smoothBias  = cu.imv == IMV_HPEL ? pic.tg2SmoothBias : 100;
+  return uniPredBias * smoothBias / 10000.0;
+}
+
 // Makes tempCS the best result of the current CU if it is better than the best so far; returns whether it did
 bool EncModeCtrl::xKeepIfBest( const EncTestMode& encTestmode, CodingStructure* tempCS, const bool useEDO )
 {
   ComprCUCtx& cuECtx = m_ComprCUCtxList.back();
 
-  // for now just a simple decision based on RD-cost or choose tempCS if bestCS is not yet coded
-  if( tempCS->cost != MAX_DOUBLE && ( !cuECtx.bestCS || ( ( tempCS->cost + ( useEDO ? tempCS->costDbOffset : 0 ) ) < ( cuECtx.bestCS->cost + ( useEDO ? cuECtx.bestCS->costDbOffset : 0 ) ) ) ) )
+  // On a noisy picture of the tune the modes of one CU compete with the fork's cost factors; the stored costs stay
+  // true (the fork recomputes the winner's cost, mode_decision.c 3990-3993), so no split decision sees the factors.
+  const Picture& pic       = *tempCS->picture;
+  const bool     tg2Biased = ( pic.tg2UniPredBias != 100 || pic.tg2SmoothBias != 100 ) && cuECtx.bestCS
+                             && !isModeSplit( encTestmode ) && !isModeSplit( cuECtx.bestMode )
+                             && tempCS->cus.size() == 1 && cuECtx.bestCS->cus.size() == 1;
+  bool better;
+  if( tg2Biased )
+  {
+    const double tempCost = ( tempCS->cost + ( useEDO ? tempCS->costDbOffset : 0 ) ) * tg2CostFactor( *tempCS->cus[0], pic );
+    const double bestCost = ( cuECtx.bestCS->cost + ( useEDO ? cuECtx.bestCS->costDbOffset : 0 ) ) * tg2CostFactor( *cuECtx.bestCS->cus[0], pic );
+    better = tempCS->cost != MAX_DOUBLE && tempCost < bestCost;
+  }
+  else
+  {
+    // for now just a simple decision based on RD-cost or choose tempCS if bestCS is not yet coded
+    better = tempCS->cost != MAX_DOUBLE && ( !cuECtx.bestCS || ( ( tempCS->cost + ( useEDO ? tempCS->costDbOffset : 0 ) ) < ( cuECtx.bestCS->cost + ( useEDO ? cuECtx.bestCS->costDbOffset : 0 ) ) ) );
+  }
+
+  if( better )
   {
     cuECtx.bestCS   = tempCS;
     cuECtx.bestCU   = tempCS->cus[0];

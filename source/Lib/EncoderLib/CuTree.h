@@ -215,6 +215,7 @@ private:
   void   xDistribute         ( Frame& ref, int bx, int by, const MotionVector& mv, double dist, double rate ) const;
   void   xSetPicQpOffsets    ( const std::vector<Picture*>& codingOrder, int batchEndPoc );
   void   xSetQpOffsets       ( const Frame& frame, Picture* pic ) const;
+  void   xSetTg2TplQps       ( const Frame& frame, Picture* pic ) const;
 };
 
 } // namespace vvenc

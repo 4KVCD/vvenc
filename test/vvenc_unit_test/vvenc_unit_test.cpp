@@ -9539,6 +9539,183 @@ static bool test_CuTreeLookAhead()
   return passed;
 }
 
+// Tune film DEV probes (CommonLib/Tg2Probes.h): the fork's rules ported as pure functions, against values worked out
+// from the fork's code (SVT-AV1-Essential; work/tg2/film_design.md, section 7).
+static bool test_Tg2Film()
+{
+  bool passed = true;
+  auto expect = [&passed]( bool ok, const char* what )
+  {
+    if( !ok )
+    {
+      printf( "Tg2Film: %s\n", what );
+      passed = false;
+    }
+  };
+
+  // the noise estimate: a flat plane has none, a plane with fewer than 16 interior samples gives no estimate, and a
+  // 10-bit plane made from an 8-bit one by << 2 reads exactly as the 8-bit plane
+  {
+    static constexpr int W = 24, H = 20;
+    std::vector<int16_t> flat( W * H, 512 );
+    expect( tg2NoiseLevelFp16( flat.data(), W, W, H, 10 ) == 0, "noise of a flat plane" );
+    expect( tg2NoiseLevelFp16( flat.data(), W, 5, 5, 10 ) == -65536, "noise of a plane with 9 interior samples" );
+
+    std::mt19937 rng( 1 );
+    std::vector<int16_t> plane8( W * H ), plane10( W * H );
+    for( int i = 0; i < W * H; i++ )
+    {
+      plane8[i]  = int16_t( 120 + rng() % 9 );
+      plane10[i] = int16_t( plane8[i] << 2 );
+    }
+    const int noise8 = tg2NoiseLevelFp16( plane8.data(), W, W, H, 8 );
+    expect( noise8 > 0, "noise of a noisy plane" );
+    expect( tg2NoiseLevelFp16( plane10.data(), W, W, H, 10 ) == noise8, "noise at 10 bits against 8 bits" );
+  }
+
+  // the noisy gate: the fork's log1p table in 16.16 (entries of ln( x ) x 65536 in steps of 1 / 32) interpolated
+  // between its entries 40 and 41 reaches 16000 exactly from the threshold on
+  {
+    const int entry40 = int( std::log( 1.25 ) * 65536.0 ), entry41 = int( std::log( 1.28125 ) * 65536.0 );
+    expect( entry40 == 14623 && entry41 == 16242, "the fork's table entries 40 and 41" );
+    auto log1pFp16 = [&]( int noise ) { const int x = 65536 + noise; return entry40 + ( ( ( x & 2047 ) * ( entry41 - entry40 ) ) >> 11 ); };
+    expect( ( ( 65536 + TG2_NOISY_LEVEL_FP16 ) >> 11 ) == 40, "the threshold lies between the entries 40 and 41" );
+    expect( log1pFp16( TG2_NOISY_LEVEL_FP16 ) >= 16000 && log1pFp16( TG2_NOISY_LEVEL_FP16 - 1 ) < 16000, "the noisy threshold" );
+    expect( -65536 < TG2_NOISY_LEVEL_FP16, "an unreliable estimate is not noisy" );
+  }
+
+  // the luma decay control: 4 from a noise estimate of 3 on
+  expect( tg2TfDecayControl( 2 ) == 3 && tg2TfDecayControl( 3 ) == 4 && tg2TfDecayControl( -65536 ) == 3, "decay control" );
+
+  // the luminance QP bias at strength 10
+  expect( tg2LumaBiasQIndex( 140, 50, 5, 10 ) == 129, "luma bias ( 140, 50, 5 )" );
+  expect( tg2LumaBiasQIndex( 200, 128, 3, 10 ) == 190, "luma bias ( 200, 128, 3 )" );
+  expect( tg2LumaBiasQIndex( 100, 0, 1, 10 ) == 96, "luma bias ( 100, 0, 1 )" );
+  expect( tg2LumaBiasQIndex( 100, 0, 0, 10 ) == 100 && tg2LumaBiasQIndex( 100, 255, 3, 10 ) == 100 && tg2LumaBiasQIndex( 100, 0, 3, 0 ) == 100,
+          "no luma bias on layer 0, at luma 255 and at strength 0" );
+
+  // the cost factors of noisy pictures by the fork's picture QP
+  expect( tg2UniPredBias100( 15 ) == 85 && tg2UniPredBias100( 16 ) == 95 && tg2UniPredBias100( 47 ) == 95 && tg2UniPredBias100( 48 ) == 100,
+          "uni-prediction factors" );
+  expect( tg2SmoothFilterBias100( 15 ) == 130 && tg2SmoothFilterBias100( 16 ) == 120 && tg2SmoothFilterBias100( 31 ) == 120
+            && tg2SmoothFilterBias100( 32 ) == 110 && tg2SmoothFilterBias100( 47 ) == 110 && tg2SmoothFilterBias100( 48 ) == 100,
+          "smooth-filter factors" );
+
+  // the temporal filter's decay: x 2 per strength step, x 16 from decay control 1 to 4, ( 0.7 x 3 )^2 x 2 x 2 at q 128
+  // and strength 3, and the linear branch below q 128
+  {
+    auto near = []( double a, double b ) { return std::abs( a - b ) <= 1e-9 * std::max( 1.0, std::abs( b ) ); };
+    expect( near( tg2TfDecay( 3, 5000, 90, 2 ), 2.0 * tg2TfDecay( 3, 5000, 90, 1 ) ), "decay per strength step" );
+    expect( near( tg2TfDecay( 1, 5000, 90, 0 ) * 16.0, tg2TfDecay( 4, 5000, 90, 0 ) ), "decay of decay control 1 against 4" );
+    expect( near( tg2TfDecay( 3, 0, 128, 3 ), 17.64 ), "decay at q 128" );
+    expect( near( tg2TfDecay( 1, 0, 127, 2 ), 0.49 * 508.0 / 256.0 ), "decay at q 127" );
+  }
+
+  // the pictures the fork filters: inter pictures of layers 0 and 1
+  expect( tg2ForkFiltersPicture( false, 0 ) && tg2ForkFiltersPicture( false, 1 ) && !tg2ForkFiltersPicture( false, 2 ) && !tg2ForkFiltersPicture( true, 0 ),
+          "pictures the fork filters" );
+
+  // the TX bias at the fork's level 2: only the intra 64x64 factor and the half-sample filter's
+  {
+    Tg2Probes probes;
+    probes.txBias      = 2;
+    probes.txBiasLevel = 2;
+    RdCost rdCost;
+    auto scaled = [&]( int size, PredMode predMode, int interDir, uint8_t imv, int temporalId )
+    {
+      rdCost.setTg2Slice( probes, predMode == MODE_INTRA, temporalId );
+      CodingUnit cu( CHROMA_420, Area( 0, 0, size, size ) );
+      cu.predMode = predMode;
+      cu.geo      = false;
+      cu.ciip     = false;
+      cu.interDir = uint8_t( interDir );
+      cu.imv      = imv;
+      return rdCost.scaleTg2TxBias( 1600, cu, cu.Y() );
+    };
+    expect( scaled( 64, MODE_INTRA, 0, IMV_OFF, 0 ) == 2400, "TX bias level 2: intra 64x64" );
+    expect( scaled( 32, MODE_INTRA, 0, IMV_OFF, 0 ) == 1600, "TX bias level 2: intra 32x32" );
+    expect( scaled( 32, MODE_INTRA, 0, IMV_OFF, 4 ) == 1600, "TX bias level 2: intra 32x32 at layer 4" );
+    expect( scaled( 32, MODE_INTER, 3, IMV_OFF, 2 ) == 1600, "TX bias level 2: bi-prediction" );
+    expect( scaled( 32, MODE_INTER, 1, IMV_HPEL, 2 ) == 2000, "TX bias level 2: half-sample filter" );
+  }
+
+  // the full-RD AC bias by picture type and layer at strength 2
+  {
+    const double expected[] = { 0.6, 1.2, 1.6, 1.8, 2.0 };
+    for( int i = 0; i < 5; i++ )
+    {
+      expect( std::abs( tg2EffectiveAcBias( 2.0, i == 0, std::max( 0, i - 1 ) ) - expected[i] ) < 1e-12, "full-RD AC bias" );
+    }
+  }
+
+  // alt-dlf: the fork's level estimate by QP for P and I slices (work/tg2/altdlf_design.md, section 3)
+  {
+    const int qps[]      = { 0, 12, 19, 20, 24, 28, 32, 37, 51 };
+    const int levelP[]   = { 4, 5,  7,  8,  10, 14, 20, 32, 63 };
+    const int levelKey[] = { 0, 1,  3,  4,  6,  10, 16, 28, 63 };
+    for( int i = 0; i < 9; i++ )
+    {
+      expect( tg2Av1FilterLevelByQ( qps[i], false ) == levelP[i] && tg2Av1FilterLevelByQ( qps[i], true ) == levelKey[i], "AV1 filter level by QP" );
+    }
+  }
+  // AV1's interior and edge limits
+  expect( tg2Av1InsideLimit( 0, 1 ) == 1 && tg2Av1InsideLimit( 3, 1 ) == 1 && tg2Av1InsideLimit( 4, 1 ) == 2 && tg2Av1InsideLimit( 10, 1 ) == 5
+            && tg2Av1InsideLimit( 16, 1 ) == 8 && tg2Av1InsideLimit( 63, 1 ) == 8 && tg2Av1InsideLimit( 10, 3 ) == 5 && tg2Av1InsideLimit( 16, 3 ) == 6,
+          "AV1 interior limit" );
+  expect( tg2Av1EdgeLimit( 4, 1 ) == 14 && tg2Av1EdgeLimit( 10, 1 ) == 29 && tg2Av1EdgeLimit( 20, 1 ) == 52, "AV1 edge limit" );
+  // the offsets of a component, configured 0 / 0
+  {
+    struct OffsetCase
+    {
+      int  sliceQp, compQp;
+      bool key, chroma;
+      int  betaDiv2, tcDiv2;
+    };
+    const OffsetCase cases[] = {
+      { 24, 24, false, false, 0, 0 }, { 32, 32, false, false, -3, -3 }, { 37, 37, false, false, -3, -5 },
+      { 28, 28, true, false, 0, 0 },  { 32, 32, true, false, -3, -2 },  { 18, 18, true, false, 4, 2 },   { 12, 12, true, false, 0, 0 },
+      { 32, 31, false, true, -7, -5 }, { 32, 31, true, true, -7, -6 },   { 12, 12, false, true, 0, 0 },
+    };
+    for( const OffsetCase& c : cases )
+    {
+      const Tg2DeblockOffsets offsets = tg2AltDlfOffsets( c.sliceQp, c.compQp, c.key, c.chroma, Tg2DeblockOffsets(), LoopFilter::betaTable(),
+                                                          LoopFilter::tcTable(), MAX_QP );
+      if( offsets.betaDiv2 != c.betaDiv2 || offsets.tcDiv2 != c.tcDiv2 )
+      {
+        printf( "Tg2Film: alt-dlf offsets of %s %s QP %d / %d: %d / %d, expected %d / %d\n", c.key ? "I" : "P", c.chroma ? "chroma" : "luma",
+                c.sliceQp, c.compQp, offsets.betaDiv2, offsets.tcDiv2, c.betaDiv2, c.tcDiv2 );
+        passed = false;
+      }
+    }
+  }
+  // every QP, slice type and component: the offsets stay within the syntax's range, and nothing changes where the
+  // estimated level is in the range already
+  for( int sliceQp = 0; sliceQp <= MAX_QP; sliceQp++ )
+  {
+    for( int key = 0; key < 2; key++ )
+    {
+      for( int chroma = 0; chroma < 2; chroma++ )
+      {
+        const Tg2AltDlfLevels levels = tg2AltDlfLevels( sliceQp, key != 0, chroma != 0 );
+        for( const int configured : { -12, 0, 12 } )
+        {
+          const Tg2DeblockOffsets offsets = tg2AltDlfOffsets( sliceQp, sliceQp, key != 0, chroma != 0, Tg2DeblockOffsets{ configured, configured },
+                                                              LoopFilter::betaTable(), LoopFilter::tcTable(), MAX_QP );
+          expect( offsets.betaDiv2 >= -12 && offsets.betaDiv2 <= 12 && offsets.tcDiv2 >= -12 && offsets.tcDiv2 <= 12, "alt-dlf offsets in range" );
+          expect( levels.capped != levels.estimate || ( offsets.betaDiv2 == configured && offsets.tcDiv2 == configured ),
+                  "alt-dlf offsets unchanged at a level in the range" );
+        }
+      }
+    }
+  }
+  // I-slice deblocking (VVENC_TG2_IDEBLOCK) after the level estimate was moved into its own function: the values of
+  // the code before (QP 27, key level 9: the two sharpness limits are equal below level 14)
+  expect( tg2IntraBetaOffsetDiv2( 27, 0, LoopFilter::betaTable(), MAX_QP ) == 0 && tg2IntraBetaOffsetDiv2( 32, 0, LoopFilter::betaTable(), MAX_QP ) == -2
+            && tg2IntraBetaOffsetDiv2( 37, 2, LoopFilter::betaTable(), MAX_QP ) == -3,
+          "I-slice beta offset" );
+  return passed;
+}
+
 struct UnitTestEntry
 {
   std::string name;
@@ -9599,6 +9776,7 @@ static const UnitTestEntry test_suites[] = {
     { "ThreadPool", test_ThreadPool },
     { "RefreshMarking", test_RefreshMarking },
     { "CuTreeLookAhead", test_CuTreeLookAhead },
+    { "Tg2Film", test_Tg2Film },
 };
 
 struct UnitTestArgs

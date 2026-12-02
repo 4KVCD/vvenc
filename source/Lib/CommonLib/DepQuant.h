@@ -346,6 +346,7 @@ namespace DQIntern
       m_DistOrgFact = weight.orgFact;
     }
     void   setPsyRdoqStrength( double strength ) { m_psyRdoqStrength = strength; }
+    void   setTg2DistOnlyLuma( bool distOnly )   { m_tg2DistOnlyLuma = distOnly; }
     double getPsyRdoqStrength() const { return m_psyRdoqStrength; }
     bool   usesPsyRdoq     ( const TransformUnit& tu, const ComponentID compID ) const;
     // psy-rdoq's distortion credit of a level qIdx (in qIdx units) at a source amplitude of org16 / 16 qIdx units
@@ -355,6 +356,8 @@ namespace DQIntern
     int               m_SbbSkipThrVal;   // the sub-block skip limit in half quantization steps, 6 fractional bits (0: off)
     // psy-rdoq's strength (0: off); where it acts, see usesPsyRdoq
     double            m_psyRdoqStrength = 0.0;
+    // tune grain v2 probe VVENC_TG2_SHARPTX: luma's cuts before the trellis follow the distortion alone (initQuantBlock)
+    bool              m_tg2DistOnlyLuma = false;
   };
 
 #define RICEMAX 32
@@ -549,8 +552,11 @@ public:
   // psy-rdoq strength (0: off), see DQIntern::Quantizer::usesPsyRdoq
   void setPsyRdoqStrength ( double strength ) { m_quant.setPsyRdoqStrength( strength ); }
   double getPsyRdoqStrength() const { return m_quant.getPsyRdoqStrength(); }
+  // tune grain v2 probe VVENC_TG2_SHARPTX (Tg2Probes.h): 1: luma levels by distortion alone, 2: also the light chroma rule
+  void setTg2SharpTx( int mode );
 
 private:
+  bool    xTg2IsNearFlatChroma( const TransformUnit& tu, const ComponentID compID, const CCoeffBuf& srcCoeff, const QpParam& cQP ) const;
   void    xQuantDQ          ( TransformUnit& tu, const CCoeffBuf& srcCoeff, const ComponentID compID, const QpParam& cQP, const double lambda, const Ctx& ctx, TCoeff& absSum, bool enableScalingLists, int* quantCoeff );
   bool    xProvesAllZero    ( const DQIntern::TUParameters& tuPars, const TCoeff* tCoeff, const int firstTestPos, const TCoeff quantCoeff );
   void    xDequantDQ        ( const TransformUnit& tu, CoeffBuf& recCoeff, const ComponentID compID, const QpParam& cQP, bool enableScalingLists, int* quantCoeff );
@@ -583,6 +589,7 @@ private:
   // the rate minima of xProvesAllZero, refreshed by it after the chroma tables were built; after the trellis members, so that they keep their offsets
   DQIntern::ZeroProofRates m_zeroProofRates;
   bool                     m_zeroProofRatesStale = true;
+  int                      m_tg2SharpTx = 0;   // setTg2SharpTx
 
 #if defined( TARGET_SIMD_X86 ) && ENABLE_SIMD_OPT_QUANT
   void initDepQuantX86();

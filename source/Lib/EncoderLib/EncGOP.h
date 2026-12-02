@@ -189,6 +189,7 @@ private:
   int                       m_lastRasPoc;
   int                       m_pocCRA;
   int                       m_associatedIRAPPOC;
+  Tg2ScalingListApsIds      m_tg2ScalingListApsIds; ///< tune grain v2 probe VVENC_TG2_QM: the scaling-list parameter sets sent
   vvencNalUnitType          m_associatedIRAPType;
   RateCapParam              m_rcap;
 

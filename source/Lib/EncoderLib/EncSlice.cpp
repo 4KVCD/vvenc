@@ -52,6 +52,7 @@ POSSIBILITY OF SUCH DAMAGE.
 #include "BitAllocation.h"
 #include "CommonLib/UnitTools.h"
 #include "CommonLib/Picture.h"
+#include "CommonLib/LoopFilter.h"
 #include "CommonLib/TimeProfiler.h"
 #include "CommonLib/dtrace_codingstruct.h"
 #include "Utilities/NoMallocThreadPool.h"
@@ -351,8 +352,22 @@ void EncSlice::initPic( Picture* pic )
   }
   pic->psyRateQpOffset = psyQpOffset ? psyRateQpOffset( pic->psyRateStrength ) : 0.0;
 
+  // tune film probes: the noisy gate MCTF set (VVENC_TG2_NOISE), and the source's mean luma before the QP is set
+  // (VVENC_TG2_LUMABIAS: the fork measures the unfiltered input, pic_analysis_process.c)
+  pic->tg2Noisy   = pic->m_picShared->m_tg2Noisy;
+  pic->tg2AvgLuma = -1;
+  if( m_pcEncCfg->m_tg2.lumaBias > 0 )
+  {
+    const CPelBuf luma = pic->getOrigBuf( COMP_Y );
+    pic->tg2AvgLuma = tg2AvgLuma8( luma.buf, luma.stride, luma.width, luma.height, slice->sps->bitDepths[ CH_L ] );
+  }
+
   // set QP and lambda values
   xInitSliceLambdaQP( slice );
+  if( m_pcEncCfg->useTg2BlockQps() || m_pcEncCfg->m_tg2.qm || m_pcEncCfg->m_tg2.uniPred || m_pcEncCfg->m_tg2.ifs )
+  {
+    xInitTg2Picture( pic, slice );
+  }
 
   if( psy && ! psyQpOffset )
   {
@@ -385,6 +400,150 @@ void EncSlice::initPic( Picture* pic )
 }
 
 
+// the QP a chroma component of the slice is quantized at where the block QP is the slice QP
+static int sliceChromaQp( const Slice& slice, const ComponentID compID )
+{
+  const int minQP    = -slice.sps->qpBDOffset[CH_C];
+  const int mappedQP = slice.sps->chromaQpMappingTable.getMappedChromaQpValue( compID, Clip3( minQP, MAX_QP, slice.sliceQp ) );
+  return Clip3( minQP, MAX_QP, mappedQP + slice.pps->chromaQpOffset[compID] + slice.sliceChromaQpDelta[compID] );
+}
+
+// Tune film probe VVENC_TG2_ALTDLF: the fork's alt-dlf 1 searches the deblocking level of each plane only within 4..10
+// (luma) and 0..2 (chroma). Here: the slice's beta and tc offsets of Y, Cb and Cr, moved as far as AV1's limits move
+// from the fork's level estimate for the slice QP to that level kept in the range (Tg2Probes.cpp: tg2AltDlfOffsets),
+// on top of the offsets the slice has, through its deblocking override. The PPS lets slices override its offsets and
+// carries chroma offsets of its own with the probe (EncGOP::xInitPPS), so the slice header can code Cb's and Cr's.
+static void applyTg2AltDlf( Slice& slice )
+{
+  const bool key       = slice.isIntra();
+  const int  numComps  = slice.sps->chromaFormatIdc == CHROMA_400 ? 1 : MAX_NUM_COMP;
+  bool       changed   = false;
+  Tg2DeblockOffsets offsets[MAX_NUM_COMP];
+  for( int comp = 0; comp < MAX_NUM_COMP; comp++ )
+  {
+    const Tg2DeblockOffsets configured{ slice.deblockingFilterBetaOffsetDiv2[comp], slice.deblockingFilterTcOffsetDiv2[comp] };
+    offsets[comp] = configured;
+    if( comp < numComps )
+    {
+      const ComponentID compID = ComponentID( comp );
+      const int         compQp = compID == COMP_Y ? slice.sliceQp : sliceChromaQp( slice, compID );
+      offsets[comp] = tg2AltDlfOffsets( slice.sliceQp, compQp, key, compID != COMP_Y, configured, LoopFilter::betaTable(),
+                                        LoopFilter::tcTable(), MAX_QP );
+      changed |= offsets[comp] != configured;
+    }
+  }
+  if( !changed )
+  {
+    return;
+  }
+  slice.deblockingFilterOverride = true;
+  for( int comp = 0; comp < MAX_NUM_COMP; comp++ )
+  {
+    slice.deblockingFilterBetaOffsetDiv2[comp] = slice.picHeader->deblockingFilterBetaOffsetDiv2[comp] = offsets[comp].betaDiv2;
+    slice.deblockingFilterTcOffsetDiv2  [comp] = slice.picHeader->deblockingFilterTcOffsetDiv2  [comp] = offsets[comp].tcDiv2;
+  }
+}
+
+// VVENC_TG2_DUMP with VVENC_TG2_ALTDLF: the levels and the slice's deblocking offsets, one line per picture
+static void dumpTg2AltDlf( const Slice& slice )
+{
+  const Tg2AltDlfLevels luma   = tg2AltDlfLevels( slice.sliceQp, slice.isIntra(), false );
+  const Tg2AltDlfLevels chroma = tg2AltDlfLevels( slice.sliceQp, slice.isIntra(), true );
+  fprintf( stderr, "TG2 deblock: POC %d, %c slice, QP %d, level Y %d -> %d, chroma %d -> %d, deblocking %s, beta / tc offsets "
+                   "Y %d / %d, Cb %d / %d, Cr %d / %d\n",
+           slice.poc, slice.isIntra() ? 'I' : slice.isInterP() ? 'P' : 'B', slice.sliceQp, luma.estimate, luma.capped, chroma.estimate, chroma.capped,
+           slice.deblockingFilterDisable ? "off" : "on",
+           slice.deblockingFilterBetaOffsetDiv2[COMP_Y], slice.deblockingFilterTcOffsetDiv2[COMP_Y],
+           slice.deblockingFilterBetaOffsetDiv2[COMP_Cb], slice.deblockingFilterTcOffsetDiv2[COMP_Cb],
+           slice.deblockingFilterBetaOffsetDiv2[COMP_Cr], slice.deblockingFilterTcOffsetDiv2[COMP_Cr] );
+}
+
+// Tune grain v2 probes (Tg2Probes.h) that need the picture's QP: once per picture, after its QP is set and before its
+// CTUs are coded.
+//  - VVENC_TG2_VARBOOST and VVENC_TG2_TPL: the QP of every 64x64 block against the slice QP (EncCu::xCompressCU applies
+//    them). As in the fork the variance boost lowers the block's QP first (rc_aq.c 221-288, measured on the source the
+//    CTUs code), and the TPL offset is found from the lowered QP and added (rc_aq.c 586-603).
+//  - VVENC_TG2_QM: the levels of the quantization matrices. The fork takes them from the picture's quantizer index
+//    after its variance boost has moved that index to the middle of the superblocks' range (rc_aq.c 289-307; the
+//    superblocks keep their quantizers): the same index here, and for a chroma component the index of its own QP,
+//    moved by as much.
+void EncSlice::xInitTg2Picture( Picture* pic, const Slice* slice ) const
+{
+  const Tg2Probes& probes      = m_pcEncCfg->m_tg2;
+  const int        sliceQIndex = tg2Av1QIndexOfVvcQp( slice->sliceQp );
+  int              qmQIndex    = sliceQIndex;
+
+  pic->tg2BlockQpOffsets.clear();
+  pic->tg2BlockQpUnitsPerRow = 0;
+  if( m_pcEncCfg->useTg2BlockQps() )
+  {
+    // the fork's variances come from the picture analysis, before its temporal filter (pic_analysis_process.c 616, 2071)
+    const CPelBuf org         = pic->getOrigBuf( COMP_Y );
+    const int     unitSize    = 1 << TG2_BLOCK_QP_UNIT_LOG2;
+    const int     unitsPerRow = ( org.width  + unitSize - 1 ) >> TG2_BLOCK_QP_UNIT_LOG2;
+    const int     unitsPerCol = ( org.height + unitSize - 1 ) >> TG2_BLOCK_QP_UNIT_LOG2;
+    pic->tg2BlockQpUnitsPerRow = unitsPerRow;
+    pic->tg2BlockQpOffsets.assign( size_t( unitsPerRow ) * unitsPerCol, 0 );
+
+    if( m_pcEncCfg->useTg2VarBoost() )
+    {
+      // the fork's curve for PQ video where the configuration says the video is PQ (enc_handle.c 5409-5413)
+      const bool pqVideo = m_pcEncCfg->m_transferCharacteristics == 16 || m_pcEncCfg->m_HdrMode == VVENC_HDR_PQ || m_pcEncCfg->m_HdrMode == VVENC_HDR_PQ_BT2020;
+      const int  curve   = probes.varBoostCurve >= 0 ? probes.varBoostCurve : pqVideo ? 3 : 0;
+      std::vector<int8_t> qpDrops;
+      int                 dropUnitsPerRow = 0;
+      tg2BuildVarBoostQpDrops( org.buf, org.stride, org.width, org.height, slice->sps->bitDepths[CH_L], slice->sliceQp, probes.varBoost,
+                               probes.varBoostOctile, curve, qpDrops, dropUnitsPerRow, qmQIndex );
+      CHECK( qpDrops.size() != pic->tg2BlockQpOffsets.size(), "the variance boost's grid is not the block QP grid" );
+      for( size_t i = 0; i < qpDrops.size(); i++ )
+      {
+        pic->tg2BlockQpOffsets[i] = int8_t( -qpDrops[i] );
+      }
+    }
+    const PicShared& picShared = *pic->m_picShared;
+    if( m_pcEncCfg->useTg2Tpl() && picShared.m_tg2TplBetas.size() == pic->tg2BlockQpOffsets.size() )
+    {
+      const int minQp = -slice->sps->qpBDOffset[CH_L];
+      for( size_t i = 0; i < pic->tg2BlockQpOffsets.size(); i++ )
+      {
+        const int boostedQp = Clip3( minQp, MAX_QP, slice->sliceQp + pic->tg2BlockQpOffsets[i] );
+        pic->tg2BlockQpOffsets[i] = int8_t( boostedQp + tg2TplBlockQpOffset( boostedQp, picShared.m_tg2TplBetas[i], slice->isIntra() ) - slice->sliceQp );
+      }
+    }
+  }
+  if( probes.qm )
+  {
+    if( !probes.qmRecentre )
+    {
+      // Essential takes the level from the picture's own quantizer index (md_config_process.c 185-188)
+      qmQIndex = sliceQIndex;
+    }
+    const int  qIndexShift = qmQIndex - sliceQIndex;
+    const bool hasChroma   = slice->sps->chromaFormatIdc != CHROMA_400;
+    const int  cbQIndex    = hasChroma ? tg2Av1QIndexOfVvcQp( sliceChromaQp( *slice, COMP_Cb ) ) + qIndexShift : qmQIndex;
+    const int  crQIndex    = hasChroma ? tg2Av1QIndexOfVvcQp( sliceChromaQp( *slice, COMP_Cr ) ) + qIndexShift : qmQIndex;
+    pic->tg2QmLevels = tg2QmLevelsOfQIndices( qmQIndex, cbQIndex, crQIndex, probes.qmLumaMin, probes.qmLumaMax, probes.qmChromaMin, probes.qmChromaMax );
+  }
+  // the fork's cost factors of noisy pictures, by its picture QP (md_process.c 29-33, enc_inter_prediction.c 2113-2116)
+  const int svtPictureQp = tg2SvtPictureQp( slice->sliceQp );
+  pic->tg2UniPredBias    = probes.uniPred && pic->tg2Noisy ? tg2UniPredBias100( svtPictureQp ) : 100;
+  pic->tg2SmoothBias     = probes.ifs     && pic->tg2Noisy ? tg2SmoothFilterBias100( svtPictureQp ) : 100;
+  if( probes.dump )
+  {
+    int sum = 0;
+    for( const int8_t qpOffset : pic->tg2BlockQpOffsets )
+    {
+      sum += qpOffset;
+    }
+    fprintf( stderr, "TG2 picture: POC %d, layer %d, slice QP %d (TPL: %d from the highest layer's), mean QP offset of the 64x64 blocks %.3f, "
+                     "matrix levels %d / %d / %d, mean luma %d, noisy %d, uni-pred / smooth-filter factors %d / %d %%\n",
+             slice->poc, slice->TLayer, slice->sliceQp, m_pcEncCfg->useTg2Tpl() && pic->m_picShared->m_tg2TplAnalysed ? pic->m_picShared->m_picAuxQpOffset : 0,
+             pic->tg2BlockQpOffsets.empty() ? 0.0 : double( sum ) / double( pic->tg2BlockQpOffsets.size() ),
+             pic->tg2QmLevels.luma, pic->tg2QmLevels.cb, pic->tg2QmLevels.cr,
+             pic->tg2AvgLuma, int( pic->tg2Noisy ), pic->tg2UniPredBias, pic->tg2SmoothBias );
+  }
+}
+
 // The slice chroma QP offset with which a chroma component of a slice at sliceQP is coded as in a slice at
 // sliceQP + lumaQpShift, the difference of the two mapped chroma QPs, where that makes chroma finer; else 0.
 static int getFinerChromaQpOffset( const Slice* slice, const ComponentID compID, const int sliceQP, const int lumaQpShift )
@@ -407,7 +566,9 @@ void EncSlice::xInitSliceLambdaQP( Slice* slice )
   // rate control gets the level back (EncGOP's first-pass statistics, RateCtrl::updateAfterPicEncRC), so its model
   // pairs levels with the bits coded at them, as x264's does with MB-tree.
   const int baseQP = (rcp ? slice->pic->picInitialQP - slice->pic->gopAdaptedQP : m_pcEncCfg->m_QP);
-  slice->pic->cuTreePicQpOffset = xGetCuTreePicQpOffset (slice, baseQP);
+  slice->pic->cuTreePicQpOffset = xGetCuTreePicQpOffset (slice, baseQP, rcp ? slice->pic->picInitialQP : -1);
+  // TPL probe in two-pass rate control: the sharpness probe's reference is the picture's level, not the sequence's
+  slice->pic->tg2SharpRefQp = (rcp && m_pcEncCfg->useTg2Tpl() ? slice->pic->picInitialQP : -1);
   if (rcp && slice->pic->cuTreePicQpOffset != 0)
   {
     const int levelQP = slice->pic->picInitialQP;
@@ -572,6 +733,39 @@ void EncSlice::xInitSliceLambdaQP( Slice* slice )
 
   slice->sliceQp            = iQP;
   slice->chromaQpAdjEnabled = slice->pps->chromaQpOffsetListLen > 0;
+
+  // Tune grain v2 probe VVENC_TG2_IDEBLOCK: the fork's tune raises the loop-filter sharpness of key pictures, which
+  // lowers the filter's edge-activity limit at high QP (Tg2Probes.cpp: tg2IntraBetaOffsetDiv2). Here: a lower beta
+  // offset on I slices through the slice's deblocking override, tc as configured. AV1's sharpness is one value for
+  // the picture's three planes: the chroma components' offsets move with luma's. (They must where the PPS carries no
+  // chroma offsets of its own: the decoder then takes the slice's luma offset for chroma.) VVENC_TG2_ALTDLF replaces it:
+  // within its level range (luma at most 10) the key pictures' sharpness changes no limit, and the two must not stack.
+  if( m_pcEncCfg->m_tg2.iDeblock && !m_pcEncCfg->m_tg2.altDlf && slice->isIntra() && slice->pps->deblockingFilterOverrideEnabled
+      && !slice->deblockingFilterDisable )
+  {
+    const int change = tg2IntraBetaOffsetDiv2( iQP, slice->deblockingFilterBetaOffsetDiv2[COMP_Y], LoopFilter::betaTable(), MAX_QP );
+    if( change != 0 )
+    {
+      slice->deblockingFilterOverride = true;
+      for( int comp = 0; comp < MAX_NUM_COMP; comp++ )
+      {
+        const int offset = std::max( -12, slice->deblockingFilterBetaOffsetDiv2[comp] + change );   // the syntax's lowest value
+        slice->deblockingFilterBetaOffsetDiv2[comp] = slice->picHeader->deblockingFilterBetaOffsetDiv2[comp] = offset;
+      }
+    }
+  }
+
+  if( m_pcEncCfg->m_tg2.altDlf )
+  {
+    if( slice->pps->deblockingFilterOverrideEnabled && !slice->deblockingFilterDisable )
+    {
+      applyTg2AltDlf( *slice );
+    }
+    if( m_pcEncCfg->m_tg2.dump )
+    {
+      dumpTg2AltDlf( *slice );
+    }
+  }
 }
 
 static constexpr int MAX_DEF_TL_QP_OFFSET = 5; // deeper temporal layers (GOP 64) use the last offset
@@ -587,6 +781,23 @@ static constexpr int highTL[MAX_DEF_TL_QP_OFFSET + 1] = { -1, 0, 0, 2, 4, 5 };
 // x264's --pbratio does) kept more grain energy, but its pictures' PSNR then dips 0.2 to 0.9 dB below their neighbours'
 // every other picture (crowd_run: mean picture-to-picture PSNR step 0.06 -> 0.25), a visible pulse.
 static constexpr int kFlatQpOffset = 5;
+
+// Tune grain v2 probe VVENC_TG2_TPL: the QP of the pictures nothing depends on, the QP cascade's QP of the highest
+// temporal layer for the base QP. The fork's constant-quality mode gives those pictures the configured quantizer and
+// every other picture a quantizer below it (rc_crf_cqp.c 281-304); here the same pictures keep the QP they have.
+int EncSlice::getTg2LeafQP( const VVEncCfg& encCfg, int qp, const int lumaQpBDOffset )
+{
+  int leafQp = -lumaQpBDOffset;
+  for( int i = 0; i < encCfg.m_GOPSize && i < VVENC_MAX_GOP; i++ )
+  {
+    GOPEntry entry;
+    entry.setDefaultGOPEntry();
+    entry.copyFromGopCfg( encCfg.m_GOPList[i] );
+    entry.m_vtl = std::min( 5, entry.m_temporalId );
+    leafQp = std::max( leafQp, getCascadeQP( encCfg, entry, false, qp, lumaQpBDOffset ) );
+  }
+  return leafQp;
+}
 
 // The picture QP before block QP offsets: the base QP plus the offset of the picture's temporal layer.
 int EncSlice::getCascadeQP( const VVEncCfg& encCfg, const GOPEntry& gopEntry, const bool isIntra, int qp, const int lumaQpBDOffset )
@@ -848,7 +1059,12 @@ int EncSlice::xGetQPForPicture( const Slice* slice, const int baseQP )
     // with CuTreePicStrength the CU tree's picture offset (m_picAuxQpOffset) takes the place of the QP cascade; with
     // FlatInterQP it lowers the flat levels instead
     const bool picQpFromCuTree = m_pcEncCfg->m_cuTreePicScale > 0.0 && hasBlockOffsets && ! m_pcEncCfg->m_flatInterQP;
-    qp = picQpFromCuTree
+    // tune grain v2 probe VVENC_TG2_TPL: the fork's picture QP, m_picAuxQpOffset below the QP of the pictures nothing
+    // depends on (CuTree::xSetTg2TplQps), takes the place of the QP cascade
+    const bool picQpFromTg2Tpl = m_pcEncCfg->useTg2Tpl() && hasBlockOffsets && slice->pic->m_picShared->m_tg2TplAnalysed;
+    qp = picQpFromTg2Tpl
+           ? getTg2LeafQP( *m_pcEncCfg, baseQP + slice->pic->gopAdaptedQP, lumaQpBDOffset )
+       : picQpFromCuTree
            ? baseQP + slice->pic->gopAdaptedQP
            : getCascadeQP( *m_pcEncCfg, *slice->pic->gopEntry, slice->isIntra(), baseQP + slice->pic->gopAdaptedQP, lumaQpBDOffset );
 
@@ -865,16 +1081,58 @@ int EncSlice::xGetQPForPicture( const Slice* slice, const int baseQP )
       const int configuredQp = baseQP - ( m_pcEncCfg->m_QP - m_pcEncCfg->m_configuredQP ) + slice->pic->gopAdaptedQP;
       qp = std::min( qp, configuredQp + 1 );
     }
+
+    // tune film probe VVENC_TG2_LUMABIAS: Essential's luminance QP bias, after the picture's quantizer is set
+    // (rc_crf_cqp.c 544-551), at constant QP as there (two-pass rate control adds it above the level instead,
+    // xGetCuTreePicQpOffset)
+    if( m_pcEncCfg->m_RCTargetBitrate == 0 )
+    {
+      qp += xTg2LumaBiasQpDiff( slice, qp );
+    }
   }
   qp = Clip3( -lumaQpBDOffset, MAX_QP, qp );
   return qp;
 }
 
-// The QP that CuTreePicStrength adds to a picture coded from baseQP: the dependency model's picture offset, which
-// takes the place of the QP cascade, with the cap of an I picture at a change of content. 0 without CuTreePicStrength.
-int EncSlice::xGetCuTreePicQpOffset( const Slice* slice, const int baseQP )
+// Tune film probe VVENC_TG2_LUMABIAS: the QP change (<= 0) of Essential's luminance bias for a picture coded at qp
+int EncSlice::xTg2LumaBiasQpDiff( const Slice* slice, const int qp ) const
+{
+  const int lumaBias = m_pcEncCfg->m_tg2.lumaBias;
+  if( lumaBias <= 0 || slice->pic->tg2AvgLuma < 0 )
+  {
+    return 0;
+  }
+  // the bias only lowers the quantizer: the fork's clamp to index 1 would raise a QP that maps to index 0
+  const int qIndex = tg2Av1QIndexOfVvcQp( qp );
+  const int biased = std::min( qIndex, tg2LumaBiasQIndex( qIndex, slice->pic->tg2AvgLuma, slice->TLayer, lumaBias ) );
+  return tg2VvcQpDiffOfAv1QIndices( qIndex, biased );
+}
+
+// The QP that CuTreePicStrength or the TPL probe adds to a picture above its level: the dependency model's picture
+// offset, which takes the place of the QP cascade (CuTreePicStrength: with the cap of an I picture at a change of
+// content; TPL: with the luma bias). 0 without either. levelQP: the rate control's QP of the picture in the final pass
+// of two-pass rate control, else -1 (the offset is then that of the picture coded from baseQP, for the statistics).
+int EncSlice::xGetCuTreePicQpOffset( const Slice* slice, const int baseQP, const int levelQP )
 {
   const bool hasBlockOffsets = m_pcEncCfg->hasBlockQpOffsets() && !slice->pic->m_picShared->m_ctuBimQpOffset.empty();
+
+  // TPL probe, two-pass rate control only: the one-pass look-ahead encoder runs with this config too and must keep
+  // slice QPs in its statistics
+  if( m_pcEncCfg->useTg2Tpl() && m_pcEncCfg->m_RCNumPasses == 2 && hasBlockOffsets && m_pcEncCfg->m_costMode != VVENC_COST_LOSSLESS_CODING )
+  {
+    const int lumaQpBDOffset = slice->sps->qpBDOffset[ CH_L ];
+    if( levelQP < 0 )
+    {
+      return xGetQPForPicture( slice, baseQP ) - getTg2LeafQP( *m_pcEncCfg, baseQP + slice->pic->gopAdaptedQP, lumaQpBDOffset );
+    }
+    // as xGetQPForPicture: the TPL offset below the leaf level, or for a picture the model did not analyse the
+    // cascade's distance to the leaf level; then the luma bias at the QP so reached
+    const int offset = slice->pic->m_picShared->m_tg2TplAnalysed
+                         ? slice->pic->m_picShared->m_picAuxQpOffset
+                         : getCascadeQP( *m_pcEncCfg, *slice->pic->gopEntry, slice->isIntra(), m_pcEncCfg->m_QP, lumaQpBDOffset )
+                             - getTg2LeafQP( *m_pcEncCfg, m_pcEncCfg->m_QP, lumaQpBDOffset ) + slice->pic->m_picShared->m_picAuxQpOffset;
+    return offset + xTg2LumaBiasQpDiff( slice, levelQP + offset );
+  }
 
   if( m_pcEncCfg->m_cuTreePicScale <= 0.0 || !hasBlockOffsets || m_pcEncCfg->m_costMode == VVENC_COST_LOSSLESS_CODING )
   {
@@ -996,7 +1254,6 @@ void EncSlice::compressSlice( Picture* pic )
   {
     pic->psyUsualLoss = psyUsualLoss( *slice );
   }
-
   for( auto* lnRsrc : m_TileLineEncRsrc )
   {
     lnRsrc->m_CABACEstimator    .initCtxModels( *slice );

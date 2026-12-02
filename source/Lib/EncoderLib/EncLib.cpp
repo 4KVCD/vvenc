@@ -57,6 +57,7 @@ POSSIBILITY OF SUCH DAMAGE.
 #include "PreProcess.h"
 #include "CuTree.h"
 #include "EncGOP.h"
+#include "EncSlice.h"
 #include "CommonLib/x86/CommonDefX86.h"
 
 //! \ingroup EncoderLib
@@ -261,6 +262,11 @@ void EncLib::initPass( int pass, const char* statsFName )
     const int minQueueSize = m_encCfg.m_vvencMCTF.MCTFFutureReference ? ( leadFrames + 1 + VVENC_MCTF_RANGE ) : ( leadFrames + 1 );
     m_MCTF->initStage( m_encCfg, minQueueSize, -leadFrames, true, true, false );
     m_MCTF->init( m_encCfg, m_rateCtrl->rcIsFinalPass, m_threadPool );
+    if( m_encCfg.m_tg2.tfStrength >= 0 )
+    {
+      // the fork's temporal filter reads the configured quantizer, the leaf QP here (as VVENC_TG2_TPL)
+      m_MCTF->setTg2TfLeafQp( EncSlice::getTg2LeafQP( m_encCfg, m_encCfg.m_QP, 6 * ( m_encCfg.m_internalBitDepth[ CH_L ] - 8 ) ) );
+    }
     m_encStages.push_back( m_MCTF );
     m_maxNumPicShared += minQueueSize - leadFrames;
   }
@@ -468,6 +474,14 @@ void EncLib::xInitRCCfg()
     m_firstPassCfg.m_CTUSize       = m_encCfg.m_CTUSize;
   }
   m_firstPassCfg.m_vvencMCTF.MCTF  = m_encCfg.m_vvencMCTF.MCTF;
+  // tune grain v2 recipes, two-pass: the first pass keeps the recipe's sign data hiding (it would re-decide levels after
+  // the tune's quantizer) and SAO setting, so its rates are those of the final pass's quantizer and filters (not in
+  // one-pass rate control, whose look-ahead encoder runs this config too)
+  if( m_encCfg.m_tg2.recipe != Tg2Recipe::none && m_encCfg.m_RCNumPasses == 2 )
+  {
+    m_firstPassCfg.m_SignDataHidingEnabled = m_encCfg.m_SignDataHidingEnabled;
+    m_firstPassCfg.m_bUseSAO               = m_encCfg.m_bUseSAO;
+  }
   // the first pass measures the rates with the final pass's block importance mapping; the firstpass preset also
   // leaves the CU-tree block size of the final pass
   m_firstPassCfg.m_blockImportanceMapping = m_encCfg.m_blockImportanceMapping;

@@ -56,6 +56,7 @@ POSSIBILITY OF SUCH DAMAGE.
 #include "CommonLib/dtrace_codingstruct.h"
 #include "CommonLib/Picture.h"
 #include "CommonLib/UnitTools.h"
+#include "CommonLib/Tg2QmStore.h"
 #include "CommonLib/dtrace_buffer.h"
 #include "CommonLib/TimeProfiler.h"
 #include "CommonLib/SearchSpaceCounter.h"
@@ -299,6 +300,14 @@ void EncCu::initSlice( const Slice* slice )
     m_cRdCost.setPsyStrength( EncSlice::getPsyRdStrength( *m_pcEncCfg, *slice ) );
     m_cTrQuant.getQuant()->setPsyRdoqStrength( EncSlice::getPsyRdoqStrength( *m_pcEncCfg, *slice ) );
   }
+  m_cRdCost.setTg2Slice( m_pcEncCfg->m_tg2, slice->isIntra(), slice->TLayer );
+  if( m_pcEncCfg->m_tg2.qm )
+  {
+    // tune grain v2 probe VVENC_TG2_QM: the quantizer tables of the scaling lists the picture signals
+    // (EncSlice::xInitTg2Picture set its matrix levels)
+    const int maxLog2TrDynamicRange[MAX_NUM_CH] = { slice->sps->getMaxLog2TrDynamicRange(), slice->sps->getMaxLog2TrDynamicRange() };
+    m_cTrQuant.getQuant()->adoptScalingListsOf( m_pcEncCfg->m_tg2.qmStore->tablesOf( slice->pic->tg2QmLevels, maxLog2TrDynamicRange, slice->sps->bitDepths ).owner.get() );
+  }
 }
 
 void EncCu::setCtuEncRsrc( CABACWriter* cabacEstimator, CtxCache* ctxCache, ReuseUniMv* pReuseUniMv, BlkUniMvInfoBuffer* pBlkUniMvInfoBuffer, AffineProfList* pAffineProfList, IbcBvCand* pCachedBvs )
@@ -380,6 +389,13 @@ void EncCu::init( const VVEncCfg& encCfg, const SPS& sps, std::vector<int>* cons
   m_cTrQuant.init     ( otherTrQuant ? otherTrQuant->getQuant() : nullptr, encCfg.m_RDOQ, encCfg.m_useRDOQTS, false, true, encCfg.m_quantThresholdVal, encCfg.m_sbbSkipThrVal,
                         encCfg.m_keepHighBand != 0, encCfg.m_levelLambdaVal / 64.0 );
   m_cTrQuant.getQuant()->setPsyRdoqStrength( encCfg.m_psyRdoqStrength );
+  m_cTrQuant.getQuant()->setTg2SharpTx( encCfg.m_tg2.sharpTx );
+  Quant::Tg2Tools tg2QuantTools;
+  tg2QuantTools.sharpTx        = encCfg.m_tg2.sharpTx;
+  tg2QuantTools.noiseNorm      = encCfg.m_tg2.noiseNorm;
+  tg2QuantTools.sharpness      = encCfg.m_tg2.sharpness;
+  tg2QuantTools.sharpnessRefQp = encCfg.m_tg2.sharpness > 0 ? EncSlice::getTg2LeafQP( encCfg, encCfg.m_QP, sps.qpBDOffset[CH_L] ) : 0;
+  m_cTrQuant.getQuant()->setTg2Tools( tg2QuantTools );
 
   m_pcRateCtrl = pRateCtrl;
 
@@ -791,7 +807,33 @@ void EncCu::xCompressCU( CodingStructure*& tempCS, CodingStructure*& bestCS, Par
   m_modeCtrl.initBlk( tempCS->area, slice.pic->poc );
   m_CABACEstimator->determineNeighborCus( *tempCS, partitioner.currArea(), partitioner.chType, partitioner.treeType );
 
-  if ((m_pcEncCfg->m_usePerceptQPA || isBimEnabled || m_pcEncCfg->m_lumaLevelToDeltaQPEnabled == 1) && ( pps.useDQP || m_pcEncCfg->m_maxDeltaQP == 0 ) && isLuma (partitioner.chType) && partitioner.currQgEnable())
+  if( m_pcEncCfg->useTg2BlockQps() && pps.useDQP && isLuma( partitioner.chType ) && partitioner.currQgEnable() )
+  {
+    // Tune grain v2 probes VVENC_TG2_VARBOOST and VVENC_TG2_TPL: every block that starts a quantization group (64x64,
+    // or a larger block above it in the partitioning) is coded at the slice QP plus the QP offset of the 64x64 blocks
+    // it covers (their rounded mean where it covers several), with the lambda of that QP, as the fork's superblocks are.
+    const Picture& pic      = *bestCS->picture;
+    const int unitsPerRow   = pic.tg2BlockQpUnitsPerRow;
+    const int numUnitRows   = int( pic.tg2BlockQpOffsets.size() ) / unitsPerRow;
+    const int firstUnitX    = lumaArea.x >> TG2_BLOCK_QP_UNIT_LOG2;
+    const int firstUnitY    = lumaArea.y >> TG2_BLOCK_QP_UNIT_LOG2;
+    const int lastUnitX     = std::min<int>( ( lumaArea.x + lumaArea.width  - 1 ) >> TG2_BLOCK_QP_UNIT_LOG2, unitsPerRow - 1 );
+    const int lastUnitY     = std::min<int>( ( lumaArea.y + lumaArea.height - 1 ) >> TG2_BLOCK_QP_UNIT_LOG2, numUnitRows - 1 );
+    int sumQpOffsets = 0, numUnits = 0;
+    for( int unitY = firstUnitY; unitY <= lastUnitY; unitY++ )
+    {
+      for( int unitX = firstUnitX; unitX <= lastUnitX; unitX++, numUnits++ )
+      {
+        sumQpOffsets += pic.tg2BlockQpOffsets[unitY * unitsPerRow + unitX];
+      }
+    }
+    const int qpOffset = int( std::floor( double( sumQpOffsets ) / numUnits + 0.5 ) );
+    const int blockQP  = Clip3( -sps.qpBDOffset[CH_L], MAX_QP, slice.sliceQp + qpOffset );
+    tempCS->currQP[partitioner.chType] = tempCS->baseQP =
+    bestCS->currQP[partitioner.chType] = bestCS->baseQP = blockQP;
+    updateLambda( slice, slice.getLambdas()[0], slice.sliceQp, blockQP, true );
+  }
+  else if ((m_pcEncCfg->m_usePerceptQPA || isBimEnabled || m_pcEncCfg->m_lumaLevelToDeltaQPEnabled == 1) && ( pps.useDQP || m_pcEncCfg->m_maxDeltaQP == 0 ) && isLuma (partitioner.chType) && partitioner.currQgEnable())
   {
     const PreCalcValues &pcv = *pps.pcv;
     Picture* const pic = bestCS->picture;
@@ -1040,6 +1082,12 @@ void EncCu::xCompressCU( CodingStructure*& tempCS, CodingStructure*& bestCS, Par
         const CodingUnit* colLumaCu = bestCS->lumaCS->getCU (lumaRefPos, CH_L, TREE_D);
         // update qp
         qp = colLumaCu->qp;
+        if( m_pcEncCfg->useTg2BlockQps() )
+        {
+          // tune grain v2 probes: the chroma tree is coded after the CTU's luma, whose last quantization group left its
+          // lambda: take the lambda of the QP this chroma block is coded at
+          updateLambda( slice, slice.getLambdas()[0], slice.sliceQp, qp, true );
+        }
       }
 
       m_cIntraSearch.reset();
@@ -3099,6 +3147,16 @@ static Distortion mergeStopDist( double bitsCost, double dropCost, Distortion sa
 double EncCu::calcLumaCost4MergePrediction( const TempCtx &ctxStart, const PelUnitBuf &predBuf, double lambda, CodingUnit &cu, DistParam &distParam, uint64_t* knownFracBits,
                                             double dropCost, DistParam* stopDistParam, int64_t* psyPredDiff )
 {
+  // tune film probe VVENC_TG2_UNIPRED: on a noisy picture a single-reference candidate's cost is x the fork's
+  // uni_psy_bias in its first stage (product_coding_loop.c 1793-1795). The early stop and the gates below work on the
+  // unbiased cost, so they stop at the drop cost divided by the factor: the candidate is dropped exactly where its
+  // biased cost reaches the caller's drop cost.
+  const int uniPredBias = !cu.geo && cu.interDir != 3 ? cu.cs->picture->tg2UniPredBias : 100;
+  if( uniPredBias != 100 && dropCost < MAX_DOUBLE )
+  {
+    dropCost = dropCost * 100.0 / uniPredBias;
+  }
+
   uint64_t fracBits;
   if( knownFracBits && *knownFracBits != std::numeric_limits<uint64_t>::max() )
   {
@@ -3147,6 +3205,20 @@ double EncCu::calcLumaCost4MergePrediction( const TempCtx &ctxStart, const PelUn
     {
       *psyPredDiff = diff;
     }
+  }
+  // tune grain v2 probe VVENC_TG2_ACBIAS_FAST: the fork's first stage in the ranking, the TX-bias factor of the
+  // candidate's distortion and the first-stage AC-bias term (lambda is per fractional bit). Never negative: as above,
+  // not computed for a candidate that is dropped already.
+  if( m_cRdCost.useTg2AcBiasFast() && cost < dropCost )
+  {
+    const CPelBuf orgY      = cu.cs->getOrgBuf( COMP_Y );
+    const double  sadLambda = lambda * double( 1 << SCALE_BITS );
+    cost += m_cRdCost.getTg2TxBiasFastCost( cu, orgY, predBuf.Y(), cu.cs->sps->bitDepths[CH_L], sadLambda );
+    cost += m_cRdCost.getTg2AcBiasFastCost( orgY, predBuf.Y(), sadLambda );
+  }
+  if( uniPredBias != 100 )
+  {
+    cost = cost * uniPredBias / 100.0;
   }
 
   m_uiSadBestForQPA = std::min( dist, m_uiSadBestForQPA );
@@ -3976,8 +4048,9 @@ void EncCu::xCalDebCost( CodingStructure &cs, Partitioner &partitioner )
   }
 
   //updated cost
-  // with psy-rd cs.dist also holds the psy distortion, which the deblocking estimate must not subtract
-  int64_t distTmp = ( m_cRdCost.usePsy() ? 0 : distCur - int64_t( cs.dist ) ) + distAfterDb - distBeforeDb;
+  // with psy-rd cs.dist also holds the psy distortion, which the deblocking estimate must not subtract; the same with
+  // the tune grain v2 probes' AC-bias term and TX-bias factors
+  int64_t distTmp = ( m_cRdCost.usePsy() || m_cRdCost.useTg2Dist() ? 0 : distCur - int64_t( cs.dist ) ) + distAfterDb - distBeforeDb;
   cs.costDbOffset = distTmp < 0 ? -m_cRdCost.calcRdCost( 0, -distTmp ) : m_cRdCost.calcRdCost( 0, distTmp );
 }
 

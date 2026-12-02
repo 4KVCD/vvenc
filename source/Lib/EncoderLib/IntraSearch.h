@@ -136,6 +136,7 @@ private:
   CUCtx               m_lumaResiCallFlags;
   int                 m_lumaResiCalls    = 0;
   LumaResi            m_trialBestResi;   // of xIntraCodingLumaQT's best transform so far
+  bool                m_tg2Dumped = false;   // tune grain v2 probe VVENC_TG2_DUMP: the one decision was printed
   LumaResi            m_modeBestResi;    // of xEstIntraPredLumaQT's best mode so far: csBest's
 
 protected:
@@ -258,6 +259,7 @@ private:
   ChromaCbfs xIntraChromaCodingQT     ( CodingStructure& cs, Partitioner& pm, const bool keepBestCtx );
   void     xIntraCodingLumaQT         ( CodingStructure& cs, Partitioner& pm, PelUnitBuf* pPred, const double bestCostSoFar, int numMode, bool disableMTS, const Ctx& ctxStart );
   void     xKeepLumaResiOfTrial       ( const CodingUnit& cu, const TransformUnit& tu );
+  uint64_t xTg2LumaFracBits           ( const TransformUnit& tu, uint64_t fracBits, Distortion dist );
   double   xTestISP                   ( CodingStructure& cs, Partitioner& pm, double bestCostSoFar, PartSplit ispType, bool& splitcbf, uint64_t& singleFracBits, Distortion& singleDistLuma, CUCtx& cuCtx);
   int      xSpeedUpISP                ( int speed, bool& testISP, int mode, int& noISP, int& endISP, CodingUnit& cu, static_vector<ModeInfo, FAST_UDI_MAX_RDMODE_NUM>& RdModeList,const ModeInfo& bestPUMode, int bestISP, int bestLfnstIdx);
   void     xSpeedUpIntra              ( double bestcost, int& EndMode, int& speedIntra, CodingUnit& cu);

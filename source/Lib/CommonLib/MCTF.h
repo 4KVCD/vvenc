@@ -139,6 +139,8 @@ public:
   virtual ~MCTF();
 
   void init( const VVEncCfg& encCfg, bool isFinalPass, NoMallocThreadPool* threadPool );
+  // The QP of the deepest layer, the base of the tune's fork-style TF strength (VVENC_TG2_TF).
+  void setTg2TfLeafQp( int qp ) { m_tg2TfLeafQp = qp; }
 
 protected:
   virtual void initPicture    ( Picture* pic );
@@ -231,6 +233,11 @@ private:
   double                m_filterStrength[VVENC_MAX_MCTF_FRAMES];   // the strength the encoding's filter uses, per MCTF index
   int                   m_mctfUnitSize;
   FgaRowKernels         m_fgaKernels;       // the temporal residual of the improved film grain analysis (--fga 2)
+  // The tune's noise estimate per component (fp16, -65536 = unknown) of the last picture the fork filters, its noisy
+  // gate (held for the pictures between, as the fork's sequence control holds it), and the leaf QP of the TF strength.
+  int                   m_tg2Noise[MAX_NUM_COMP] = { 0, 0, 0 };
+  bool                  m_tg2NoisyGate = false;
+  int                   m_tg2TfLeafQp  = 0;
 
   void subsampleLuma    (const PelStorage &input, PelStorage &output, const int factor = 2) const;
 
@@ -302,11 +309,17 @@ private:
   bool estimateLumaLn   ( std::atomic_int& blockX, std::atomic_int* prevLineX, Array2D<MotionVector> &mvs, const PelStorage &orig, const PelStorage &buffer, const int refMargin, const int blockSize,
     const Array2D<MotionVector> *previous, const int factor, const bool doubleRes, int blockY, int bitDepth ) const;
 
-  void bilateralFilter  (const PelStorage &orgPic, std::deque<TemporalFilterSourcePicInfo> &srcFrameInfo, PelStorage &newOrgPic, double overallStrength, KeepUnitStats* keepStats = nullptr) const;
+  // sigmaSqOfComp, when set, replaces the filter's sigma squared per component (the tune's fork-style strength).
+  void bilateralFilter  (const PelStorage &orgPic, std::deque<TemporalFilterSourcePicInfo> &srcFrameInfo, PelStorage &newOrgPic, double overallStrength, KeepUnitStats* keepStats = nullptr, const double* sigmaSqOfComp = nullptr) const;
   void updateKeepGate   ( const std::vector<KeepUnitStats>& stats );
-  void filterAndKeepDetail( const PelStorage& orgPic, std::deque<TemporalFilterSourcePicInfo>& srcFrameInfo, PelStorage& newOrgPic, double overallStrength );
+  void filterAndKeepDetail( const PelStorage& orgPic, std::deque<TemporalFilterSourcePicInfo>& srcFrameInfo, PelStorage& newOrgPic, double overallStrength, const double* sigmaSqOfComp = nullptr );
 
-  void xFinalizeBlkLine (const PelStorage &orgPic, std::deque<TemporalFilterSourcePicInfo> &srcFrameInfo, PelStorage &newOrgPic, int yStart, const double sigmaSqCh[MAX_NUM_CH], double overallStrenght, KeepUnitStats* keepStats) const;
+  void xFinalizeBlkLine (const PelStorage &orgPic, std::deque<TemporalFilterSourcePicInfo> &srcFrameInfo, PelStorage &newOrgPic, int yStart, const double sigmaSqCh[MAX_NUM_CH], double overallStrenght, KeepUnitStats* keepStats, const double* sigmaSqOfComp) const;
+
+  // The tune's noise estimate (VVENC_TG2_NOISE) of the last picture the fork would filter, the noisy gate it sets, and
+  // the sigma squared per component of the fork-style filter strength (VVENC_TG2_TF) of picture pic.
+  void tg2EstimateNoise ( Picture& pic );
+  void tg2SigmaSq       ( Picture& pic, double sigmaSqOfComp[MAX_NUM_COMP] ) const;
 
   // One level of the motion search of one reference: the arguments of motionEstimationLuma.
   struct MotionSearchJob

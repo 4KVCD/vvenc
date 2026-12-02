@@ -1145,6 +1145,13 @@ Distortion InterSearch::xPatternRefinement( const CPelBuf* pcPatternKey,
   return uiDistBest;
 }
 
+// Tune film probe VVENC_TG2_UNIPRED: a uni-predicted motion cost x the fork's uni_psy_bias in percent
+// (product_coding_loop.c 1793-1795), for the uni / bi choice only; unset costs (MAX_UINT and above) stay unset
+static Distortion tg2UniPredCost( const Distortion cost, const int uniPredBias )
+{
+  return cost >= MAX_UINT ? cost : cost * uniPredBias / 100;
+}
+
 //! search of the best candidate for inter prediction
 bool InterSearch::predInterSearch(CodingUnit& cu, Partitioner& partitioner, double& bestCostInter)
 {
@@ -1741,7 +1748,13 @@ bool InterSearch::predInterSearch(CodingUnit& cu, Partitioner& partitioner, doub
     }
 
     uiLastModeTemp = uiLastMode;
-    if ( uiCostBi <= uiCost[0] && uiCostBi <= uiCost[1])
+    // tune film probe VVENC_TG2_UNIPRED: on a noisy picture bi-prediction competes with the uni-predicted costs x the
+    // fork's factor; the costs kept are the true ones
+    const int  uniPredBias = cu.cs->picture->tg2UniPredBias;
+    const bool chooseBi    = uniPredBias == 100
+                               ? uiCostBi <= uiCost[0] && uiCostBi <= uiCost[1]
+                               : uiCostBi <= tg2UniPredCost( uiCost[0], uniPredBias ) && uiCostBi <= tg2UniPredCost( uiCost[1], uniPredBias );
+    if ( chooseBi )
     {
       bestCostInter = uiCostBi;
       uiLastMode = 2;
@@ -1786,7 +1799,7 @@ bool InterSearch::predInterSearch(CodingUnit& cu, Partitioner& partitioner, doub
     {
       cu.BcwIdx = BCW_DEFAULT; // Reset to default for the Non-NormalMC modes.
     }
-    uiHevcCost = (uiCostBi <= uiCost[0] && uiCostBi <= uiCost[1]) ? uiCostBi : ((uiCost[0] <= uiCost[1]) ? uiCost[0] : uiCost[1]);
+    uiHevcCost = chooseBi ? uiCostBi : ((uiCost[0] <= uiCost[1]) ? uiCost[0] : uiCost[1]);
     if (m_pcEncCfg->m_Affine > 2)
     {
       if (cu.slice->TLayer > 3)
@@ -3979,6 +3992,10 @@ void InterSearch::xEstimateInterResidualQT(CodingStructure &cs, Partitioner &par
           const CPelBuf& orgResi = orgResiBuf.get(compID);
 
           nonCoeffDist = m_pcRdCost->getDistPart(zeroBuf, orgResi, channelBitDepth, compID, DF_SSE); // initialized with zero residual distortion
+          if( m_pcRdCost->useTg2Dist() )   // tune grain v2 probes: without the residual the block is its prediction
+          {
+            nonCoeffDist = m_pcRdCost->getTg2Dist( nonCoeffDist, cu, compArea, cs.getOrgBuf( compArea ), cs.getPredBuf( compArea ) );
+          }
 
           if (!tu.noResidual)
           {
@@ -4035,6 +4052,15 @@ void InterSearch::xEstimateInterResidualQT(CodingStructure &cs, Partitioner &par
 
           m_pcTrQuant->invTransformNxN(tu, compID, resiBuf, cQP);
           currCompDist = m_pcRdCost->getDistPart(orgResi, resiBuf, channelBitDepth, compID, DF_SSE);
+          if( m_pcRdCost->useTg2Dist() )   // tune grain v2 probes: of prediction + residual (luma and chroma)
+          {
+            currCompDist = m_pcRdCost->getTg2Dist( currCompDist, cu, compArea, cs.getOrgBuf( compArea ), cs.getPredBuf( compArea ), resiBuf );
+          }
+          if( m_pcRdCost->useTg2AcRate() && compID == COMP_Y )
+          {
+            // the credit weighs in this block's choices (coded or dropped, the transform); the CU's final bits are counted without it
+            currCompFracBits = m_pcRdCost->applyTg2AcRate( currCompFracBits, tu );
+          }
           currCompCost = m_pcRdCost->calcRdCost(currCompFracBits, currCompDist, false);
           if( m_pcRdCost->usePsy() && compID == COMP_Y )   // psy-rd: coding it keeps the texture of prediction + residual
           {
@@ -4260,6 +4286,11 @@ void InterSearch::xEstimateInterResidualQT(CodingStructure &cs, Partitioner &par
 
             currCompDistCb = m_pcRdCost->getDistPart(orgResiBuf.Cb(), cbResi, channelBitDepth, COMP_Cb, DF_SSE);
             currCompDistCr = m_pcRdCost->getDistPart(orgResiBuf.Cr(), crResi, channelBitDepth, COMP_Cr, DF_SSE);
+            if( m_pcRdCost->useTg2Dist() )   // tune grain v2 probes
+            {
+              currCompDistCb = m_pcRdCost->getTg2Dist( currCompDistCb, cu, cbArea, cs.getOrgBuf( cbArea ), cs.getPredBuf( cbArea ), cbResi );
+              currCompDistCr = m_pcRdCost->getTg2Dist( currCompDistCr, cu, crArea, cs.getOrgBuf( crArea ), cs.getPredBuf( crArea ), crResi );
+            }
             currCompCost = m_pcRdCost->calcRdCost(currCompFracBits, currCompDistCr + currCompDistCb, false);
           }
           else
@@ -4436,6 +4467,22 @@ void InterSearch::xEstimateInterResidualQT(CodingStructure &cs, Partitioner &par
 // psy-rd of the luma prediction alone over an area of the CU (its residual dropped). Over the whole CU the TU search
 // asks for it where one TU covers the CU, and encodeResAndCalcRdInterCU after the search: the value is kept
 // (m_psyPredDistCU, set before the search from the caller's measurement or cleared). The prediction does not change.
+// Tune grain v2 probes: the distortion of a component of the CU's final reconstruction from its SSE: the TX-bias
+// factors, and the AC-bias term transform block by transform block, as the search of the residual measured it
+Distortion InterSearch::xTg2DistOfReco( const CodingStructure &cs, const CodingUnit &cu, const ComponentID compID, Distortion sse ) const
+{
+  Distortion dist = m_pcRdCost->scaleTg2TxBias( sse, cu, cs.area.blocks[compID] );
+  for( const TransformUnit* tu : cs.tus )
+  {
+    const CompArea& blk = tu->blocks[compID];
+    if( blk.valid() )
+    {
+      dist += m_pcRdCost->getTg2AcBiasDist( cs.getOrgBuf( blk ), cs.getRecoBuf( blk ), CPelBuf(), compID );
+    }
+  }
+  return dist;
+}
+
 Distortion InterSearch::xGetPsyOfPrediction( const CodingStructure &cs, const CompArea &area )
 {
   const bool wholeCU = area == cs.area.Y();
@@ -4492,7 +4539,8 @@ void InterSearch::encodeResAndCalcRdInterCU(CodingStructure &cs, Partitioner &pa
       CPelBuf reco = cs.getRecoBuf (compID);
       CPelBuf org  = cs.getOrgBuf  (compID);
 
-      distortion  += m_pcRdCost->getDistPart( org, reco, sps.bitDepths[ toChannelType( compID ) ], compID, DF_SSE );
+      const Distortion sse = m_pcRdCost->getDistPart( org, reco, sps.bitDepths[ toChannelType( compID ) ], compID, DF_SSE );
+      distortion  += m_pcRdCost->useTg2Dist() ? xTg2DistOfReco( cs, cu, compID, sse ) : sse;
     }
 
     CodingUnit& cu = *cs.getCU(partitioner.chType, TREE_D);
@@ -4648,7 +4696,8 @@ void InterSearch::encodeResAndCalcRdInterCU(CodingStructure &cs, Partitioner &pa
     CPelBuf reco = cs.getRecoBuf (compID);
     CPelBuf org  = cs.getOrgBuf  (compID);
 
-    finalDistortion += m_pcRdCost->getDistPart( org, reco, sps.bitDepths[toChannelType(compID)], compID, DF_SSE );
+    const Distortion sse = m_pcRdCost->getDistPart( org, reco, sps.bitDepths[toChannelType(compID)], compID, DF_SSE );
+    finalDistortion += m_pcRdCost->useTg2Dist() ? xTg2DistOfReco( cs, cu, compID, sse ) : sse;
   }
 
   if( psyChoice )   // the final luma reconstruction is the one the choice measured: the prediction, or tmpReco
@@ -5497,8 +5546,12 @@ void InterSearch::xPredAffineInterSearch( CodingUnit& cu,
     uiCost[0] = uiCost[1] = MAX_UINT;
   }
 
-  // Affine ME result set
-  if (uiCostBi <= uiCost[0] && uiCostBi <= uiCost[1]) // Bi
+  // Affine ME result set; tune film probe VVENC_TG2_UNIPRED: the uni-predicted costs x the fork's factor in the choice
+  const int  uniPredBias = cu.cs->picture->tg2UniPredBias;
+  const bool chooseBi    = uniPredBias == 100
+                             ? uiCostBi <= uiCost[0] && uiCostBi <= uiCost[1]
+                             : uiCostBi <= tg2UniPredCost( uiCost[0], uniPredBias ) && uiCostBi <= tg2UniPredCost( uiCost[1], uniPredBias );
+  if (chooseBi) // Bi
   {
     lastMode = 2;
     affineCost = uiCostBi;

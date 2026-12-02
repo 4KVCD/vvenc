@@ -405,8 +405,11 @@ void applyFrac8Core_4Tap( const Pel* org, const ptrdiff_t origStride, Pel* dst, 
 
 inline static float fastExp( float n, float d )
 {
-  // using the e^x ~= ( 1 + x/n )^n for n -> inf
-  float x = 1.0f + n / ( d * 1024 );
+  // using the e^x ~= ( 1 + x/n )^n for n -> inf. The base is clamped at 0, e^x's limit: from x = -1024 on it would turn
+  // negative and its even power grow without bound (inf from about x = -2140, then a NaN sample stored as 0, a black
+  // dot). VVenC's own sigmas keep x above about -710 (luma) and -910 (chroma, sigma^2 900); the tune's small fork sigma
+  // reached it at bright moving edges.
+  float x = std::max( 0.0f, 1.0f + n / ( d * 1024 ) );
   x *= x; x *= x; x *= x; x *= x;
   x *= x; x *= x; x *= x; x *= x;
   x *= x; x *= x;
@@ -728,6 +731,8 @@ void MCTF::init( const VVEncCfg& encCfg, bool isFinalPass, NoMallocThreadPool* t
   m_isFinalPass = isFinalPass;
   m_filterPoc   = 0;
   m_keepDetailActive = false;
+  m_tg2NoisyGate     = false;
+  std::fill( m_tg2Noise, m_tg2Noise + MAX_NUM_COMP, 0 );
   m_area        = Area( 0, 0, m_encCfg->m_PadSourceWidth, m_encCfg->m_PadSourceHeight );
 
   // TLayer (TL) dependent definition of drop frames: TL = 4,  TL = 3,  TL = 2,  TL = 1,  TL = 0
@@ -1049,6 +1054,20 @@ void MCTF::filter( const std::deque<Picture*>& picFifo, int filterIdx )
     return;
   }
 
+  // The tune's fork-style temporal filter: whether the fork filters this picture (VVENC_TG2_TF_VQ, else VVenC's set)
+  // and the noise gate (VVENC_TG2_NOISE), estimated on those pictures before filtering and held for the pictures after
+  // them in POC order, the fork's display order (pd_process.c 3773-3776, 3864)
+  const bool tg2ForkPicture    = pic->gopEntry && tg2ForkFiltersPicture( pic->gopEntry->m_sliceType == 'I', pic->gopEntry->m_temporalId );
+  const bool tg2MayFilter      = !m_encCfg->m_tg2.tfVq || tg2ForkPicture;
+  if( m_encCfg->m_tg2.noise )
+  {
+    if( tg2ForkPicture && pic->useMCTF )
+    {
+      tg2EstimateNoise( *pic );
+    }
+    pic->m_picShared->m_tg2Noisy = m_tg2NoisyGate;
+  }
+
   const int mctfIdx            = pic->gopEntry ? pic->gopEntry->m_mctfIndex : -1;
   const double overallStrength = mctfIdx >= 0 ? m_encCfg->m_vvencMCTF.MCTFStrengths[ mctfIdx ] : -1.0;
   const double filterStrength  = mctfIdx >= 0 ? m_filterStrength[ mctfIdx ] : -1.0;   // with the level tilt
@@ -1232,11 +1251,20 @@ void MCTF::filter( const std::deque<Picture*>& picFifo, int filterIdx )
       }
     }
 
+    // the sigma of the tune's fork-style filter strength (VVENC_TG2_TF), or VVenC's own
+    double tg2SigmaSqOfComp[ MAX_NUM_COMP ];
+    const double* sigmaSqOfComp = nullptr;
+    if( m_encCfg->m_tg2.tfStrength >= 0 && isFilterThisFrame && tg2MayFilter )
+    {
+      tg2SigmaSq( *pic, tg2SigmaSqOfComp );
+      sigmaSqOfComp = tg2SigmaSqOfComp;
+    }
+
     // filter
-    if( isFilterThisFrame && pic->useMCTF )
+    if( isFilterThisFrame && pic->useMCTF && tg2MayFilter )
     {
       fltrBuf.create( m_encCfg->m_internChromaFormat, m_area, 0, MCTF_FRAME_MARGIN );
-      filterAndKeepDetail( origBuf, srcFrameInfo, fltrBuf, filterStrength );
+      filterAndKeepDetail( origBuf, srcFrameInfo, fltrBuf, filterStrength, sigmaSqOfComp );
 
       // CuTreePicStrength's noise floor (CuTree::xSetQpOffsets): the luma energy the filter removes, measured on the
       // pictures of temporal layer 2, whose strength-table entry does not change with the QP (the filter's sigma does)
@@ -1270,7 +1298,7 @@ void MCTF::filter( const std::deque<Picture*>& picFifo, int filterIdx )
       const bool repeatsLeftOut = m_encCfg->m_fga >= 2
                                   && fgaLeaveOutRepeats( origBuf, pic->poc, picFifo, srcFrameInfo, grainRefs );
       std::deque<TemporalFilterSourcePicInfo>& fgaRefs = repeatsLeftOut ? grainRefs : srcFrameInfo;
-      if( isFilterThisFrame && pic->useMCTF && filterStrength == FGA_FILTER_STRENGTH && !repeatsLeftOut )
+      if( isFilterThisFrame && pic->useMCTF && tg2MayFilter && !sigmaSqOfComp && filterStrength == FGA_FILTER_STRENGTH && !repeatsLeftOut )
       {
         // the picture filtered for the encoding is exactly the one the analysis needs (from QP 20 on with MCTFLevelTilt
         // off; the tilt raises the upper temporal levels' strength, so for those the analysis filters its own copy)
@@ -1394,10 +1422,10 @@ void MCTF::filter( const std::deque<Picture*>& picFifo, int filterIdx )
             }
           }
           const bool doFilter = ( numZeroRMSCtus * 100 <= numCtu * 6 );
-          if( doFilter )
+          if( doFilter && tg2MayFilter )
           {
             fltrBuf.create( m_encCfg->m_internChromaFormat, m_area, 0, MCTF_FRAME_MARGIN );
-            filterAndKeepDetail( origBuf, srcFrameInfo, fltrBuf, filterStrength );
+            filterAndKeepDetail( origBuf, srcFrameInfo, fltrBuf, filterStrength, sigmaSqOfComp );
           }
         }
       }
@@ -2319,7 +2347,7 @@ void MCTF::motionEstimationLumaJobs( const std::vector<MotionSearchJob>& jobs ) 
   }
 }
 
-void MCTF::xFinalizeBlkLine( const PelStorage &orgPic, std::deque<TemporalFilterSourcePicInfo> &srcFrameInfo, PelStorage &newOrgPic, int yStart, const double sigmaSqCh[MAX_NUM_CH], double overallStrength, KeepUnitStats* keepStats ) const
+void MCTF::xFinalizeBlkLine( const PelStorage &orgPic, std::deque<TemporalFilterSourcePicInfo> &srcFrameInfo, PelStorage &newOrgPic, int yStart, const double sigmaSqCh[MAX_NUM_CH], double overallStrength, KeepUnitStats* keepStats, const double* sigmaSqOfComp ) const
 {
   PROFILER_SCOPE_AND_STAGE( 1, _TPROF, P_MCTF_APPLY );
 
@@ -2336,7 +2364,7 @@ void MCTF::xFinalizeBlkLine( const PelStorage &orgPic, std::deque<TemporalFilter
     const int height    = orgPic.bufs[c].height;
     const int width     = orgPic.bufs[c].width;
 
-    const double sigmaSq = sigmaSqCh[ toChannelType( compID) ];
+    const double sigmaSq = sigmaSqOfComp ? sigmaSqOfComp[compID] : sigmaSqCh[ toChannelType( compID) ];
     const double weightScaling = overallStrength * ( isChroma( compID ) ? m_chromaFactor : 0.4 );
     const ClpRng clpRng{ m_encCfg->m_internalBitDepth[toChannelType( compID )] };
 
@@ -2433,18 +2461,18 @@ void MCTF::updateKeepGate( const std::vector<KeepUnitStats>& stats )
   }
 }
 
-void MCTF::filterAndKeepDetail( const PelStorage& orgPic, std::deque<TemporalFilterSourcePicInfo>& srcFrameInfo, PelStorage& newOrgPic, double overallStrength )
+void MCTF::filterAndKeepDetail( const PelStorage& orgPic, std::deque<TemporalFilterSourcePicInfo>& srcFrameInfo, PelStorage& newOrgPic, double overallStrength, const double* sigmaSqOfComp )
 {
   if( !m_encCfg->m_mctfKeepDetail )
   {
-    bilateralFilter( orgPic, srcFrameInfo, newOrgPic, overallStrength );
+    bilateralFilter( orgPic, srcFrameInfo, newOrgPic, overallStrength, nullptr, sigmaSqOfComp );
     return;
   }
 
   const int unitsWide = ( orgPic.Y().width  + m_mctfUnitSize - 1 ) / m_mctfUnitSize;
   const int unitsHigh = ( orgPic.Y().height + m_mctfUnitSize - 1 ) / m_mctfUnitSize;
   std::vector<KeepUnitStats> stats( unitsWide * unitsHigh );
-  bilateralFilter( orgPic, srcFrameInfo, newOrgPic, overallStrength, stats.data() );
+  bilateralFilter( orgPic, srcFrameInfo, newOrgPic, overallStrength, stats.data(), sigmaSqOfComp );
 
   updateKeepGate( stats );
 
@@ -2454,7 +2482,53 @@ void MCTF::filterAndKeepDetail( const PelStorage& orgPic, std::deque<TemporalFil
   }
 }
 
-void MCTF::bilateralFilter(const PelStorage& orgPic, std::deque<TemporalFilterSourcePicInfo>& srcFrameInfo, PelStorage& newOrgPic, double overallStrength, KeepUnitStats* keepStats) const
+// The fork's noise estimate of every plane of the unfiltered picture (temporal_filtering.c 3558-3587, 3591-3621) and
+// its noisy gate (pd_process.c 3864): luma at least TG2_NOISY_LEVEL_FP16
+void MCTF::tg2EstimateNoise( Picture& pic )
+{
+  const PelStorage& orig = pic.getOrigBuffer();
+  std::fill( m_tg2Noise, m_tg2Noise + MAX_NUM_COMP, 0 );
+  for( int c = 0; c < getNumberValidComponents( m_encCfg->m_internChromaFormat ); c++ )
+  {
+    const ComponentID compID = ComponentID( c );
+    const CPelBuf     plane  = orig.get( compID );
+    m_tg2Noise[c] = tg2NoiseLevelFp16( plane.buf, plane.stride, plane.width, plane.height, m_encCfg->m_internalBitDepth[ toChannelType( compID ) ] );
+  }
+  m_tg2NoisyGate = m_tg2Noise[ COMP_Y ] >= TG2_NOISY_LEVEL_FP16;
+}
+
+// MCTF's sigma squared per component from the fork's decay of its filter weights at --tf-strength VVENC_TG2_TF
+// (temporal_filtering.c 2691-2773): decay control 3 (4 from a noise estimate of 3 on) for luma and 6 for chroma, 1 for
+// all on a noisy picture whose 64x64 blocks' mean variance is below 1000 (VVENC_TG2_TF_VQ, 2697-2702)
+void MCTF::tg2SigmaSq( Picture& pic, double sigmaSqOfComp[ MAX_NUM_COMP ] ) const
+{
+  const GOPEntry& gopEntry = *pic.gopEntry;
+  int decayControl[ MAX_NUM_COMP ] = { tg2TfDecayControl( m_tg2Noise[ COMP_Y ] ), 6, 6 };
+  if( m_encCfg->m_tg2.tfVq && m_tg2NoisyGate )
+  {
+    const CPelBuf luma = pic.getOrigBuffer().get( COMP_Y );
+    if( tg2PicAvgVariance( luma.buf, luma.stride, luma.width, luma.height, m_encCfg->m_internalBitDepth[ CH_L ] ) < TG2_VQ_PIC_AVG_VARIANCE )
+    {
+      std::fill( decayControl, decayControl + MAX_NUM_COMP, 1 );
+    }
+  }
+
+  const int qIndex = tg2TfQIndex( m_tg2TfLeafQp, gopEntry.m_sliceType == 'I', gopEntry.m_temporalId, m_encCfg->m_maxTLayer );
+  for( int c = 0; c < MAX_NUM_COMP; c++ )
+  {
+    const double decay = tg2TfDecay( decayControl[c], m_tg2Noise[c], qIndex, m_encCfg->m_tg2.tfStrength );
+    sigmaSqOfComp[c]   = tg2TfSigmaSq( decay, m_encCfg->m_internalBitDepth[ toChannelType( ComponentID( c ) ) ] );
+  }
+
+  if( m_encCfg->m_tg2.dump )
+  {
+    fprintf( stderr, "TG2 filter: POC %d, layer %d, noise %d / %d / %d (fp16), noisy %d, decay control %d / %d / %d, q index %d, sigma^2 %.1f / %.1f / %.1f\n",
+             pic.poc, gopEntry.m_temporalId, m_tg2Noise[0], m_tg2Noise[1], m_tg2Noise[2], int( m_tg2NoisyGate ),
+             decayControl[0], decayControl[1], decayControl[2], qIndex, sigmaSqOfComp[0], sigmaSqOfComp[1], sigmaSqOfComp[2] );
+  }
+}
+
+void MCTF::bilateralFilter(const PelStorage& orgPic, std::deque<TemporalFilterSourcePicInfo>& srcFrameInfo, PelStorage& newOrgPic, double overallStrength, KeepUnitStats* keepStats, const double* sigmaSqOfComp) const
 {
   const double qp          = m_encCfg->m_QP + m_encCfg->m_QPFraction;
   const double lumaSigmaSq = m_sigmaMultiplier * ( 128.0 + 3.0 / 256.0 * qp * qp * qp );
@@ -2479,6 +2553,7 @@ void MCTF::bilateralFilter(const PelStorage& orgPic, std::deque<TemporalFilterSo
       const double *sigmaSqCh;
       double overallStrength;
       KeepUnitStats* keepStats;
+      const double *sigmaSqOfComp;
       const MCTF* mctf;
       int yStart; 
     };
@@ -2493,7 +2568,7 @@ void MCTF::bilateralFilter(const PelStorage& orgPic, std::deque<TemporalFilterSo
         ITT_TASKSTART( itt_domain_MCTF_flt, itt_handle_flt );
 
         FltParams* params = static_cast<FltParams*>( task_param );
-        params->mctf->xFinalizeBlkLine( *params->orgPic, *params->srcFrameInfo, *params->newOrgPic, params->yStart, params->sigmaSqCh, params->overallStrength, params->keepStats );
+        params->mctf->xFinalizeBlkLine( *params->orgPic, *params->srcFrameInfo, *params->newOrgPic, params->yStart, params->sigmaSqCh, params->overallStrength, params->keepStats, params->sigmaSqOfComp );
 
         ITT_TASKEND( itt_domain_MCTF_flt, itt_handle_flt );
         return true;
@@ -2506,6 +2581,7 @@ void MCTF::bilateralFilter(const PelStorage& orgPic, std::deque<TemporalFilterSo
       cFltParams.sigmaSqCh       = sigmaSqCh;
       cFltParams.overallStrength = overallStrength;
       cFltParams.keepStats       = keepStats;
+      cFltParams.sigmaSqOfComp   = sigmaSqOfComp;
       cFltParams.mctf            = this;
       cFltParams.yStart          = yStart;
 
@@ -2518,7 +2594,7 @@ void MCTF::bilateralFilter(const PelStorage& orgPic, std::deque<TemporalFilterSo
   {
     for (int yStart = 0; yStart < orgPic.Y().height; yStart += m_mctfUnitSize )
     {
-      xFinalizeBlkLine( orgPic, srcFrameInfo, newOrgPic, yStart, sigmaSqCh, overallStrength, keepStats );
+      xFinalizeBlkLine( orgPic, srcFrameInfo, newOrgPic, yStart, sigmaSqCh, overallStrength, keepStats, sigmaSqOfComp );
     }
   }
 }

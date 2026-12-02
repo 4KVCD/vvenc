@@ -947,6 +947,8 @@ public:
 
 };
 
+struct Tg2ScalingLists;
+
 struct APS
 {
   uint32_t               apsId;                    // adaptation_parameter_set_id
@@ -958,6 +960,7 @@ struct APS
   bool                   hasPrefixNalUnitType;
   bool                   chromaPresent;
   int                    poc;
+  const Tg2ScalingLists* tg2ScalingLists = nullptr;   // of a scaling-list APS (tune grain v2 probe VVENC_TG2_QM)
   APS() : apsId(MAX_UINT), temporalId( 0 ), layerId( 0 ), apsType(0), hasPrefixNalUnitType(false), chromaPresent( false ), poc(-1)
   { }
 };

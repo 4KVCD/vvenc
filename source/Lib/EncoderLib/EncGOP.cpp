@@ -1199,7 +1199,7 @@ void EncGOP::xInitConstraintInfo(ConstraintInfo &ci) const
   ci.noIdrConstraintFlag                          = false;
   ci.noCraConstraintFlag                          = (m_pcEncCfg->m_DecodingRefreshType != VVENC_DRT_CRA && m_pcEncCfg->m_DecodingRefreshType != VVENC_DRT_CRA_CRE);
   ci.noGdrConstraintFlag                          = false;
-  ci.noApsConstraintFlag                          = !m_pcEncCfg->m_alf;
+  ci.noApsConstraintFlag                          = !m_pcEncCfg->m_alf && !m_pcEncCfg->m_tg2.qm;   // the tune grain v2 probe VVENC_TG2_QM sends scaling-list APSs
 }
 
 void EncGOP::xInitSPS(SPS &sps) const
@@ -1294,6 +1294,12 @@ void EncGOP::xInitSPS(SPS &sps) const
   sps.entropyCodingSyncEnabled      = m_pcEncCfg->m_entropyCodingSyncEnabled;
   sps.entryPointsPresent            = m_pcEncCfg->m_entryPointsPresent;
   sps.depQuantEnabled               = m_pcEncCfg->m_DepQuantEnabled;
+  // Tune grain v2 probe VVENC_TG2_QM: scaling lists, sent per picture (xWriteParameterSets). Blocks coded with LFNST keep
+  // a flat quantizer (sps_scaling_matrix_for_lfnst_disabled_flag 1): the lists are written for the frequencies of the
+  // primary transform, LFNST's coefficients are not those, and AV1, which has no such transform, likewise applies its
+  // matrices to two-dimensional transforms only (full_loop.c 2029: IS_2D_TRANSFORM).
+  sps.scalingListEnabled               = m_pcEncCfg->m_tg2.qm;
+  sps.disableScalingMatrixForLfnstBlks = m_pcEncCfg->m_tg2.qm;
   sps.signDataHidingEnabled         = m_pcEncCfg->m_SignDataHidingEnabled;
   sps.MTSIntra                      = m_pcEncCfg->m_MTS ;
   sps.ISP                           = m_pcEncCfg->m_ISP;
@@ -1371,6 +1377,33 @@ void EncGOP::xInitPPS(PPS &pps, const SPS &sps) const
   bUseDQP |= m_pcEncCfg->m_usePerceptQPA;
   // CU-tree at strength 0 (with CuTreePicStrength: picture QPs only) leaves every block offset 0: nothing to signal
   bUseDQP |= m_pcEncCfg->hasBlockQpOffsets() && ! ( m_pcEncCfg->useCuTree() && m_pcEncCfg->m_cuTreeStrength == 0 );
+  // tune grain v2 probes: the variance boost and TPL signal a QP per 64x64 block; delta QP is signalled only with one on
+  bUseDQP |= m_pcEncCfg->useTg2BlockQps();
+  if( m_pcEncCfg->m_tg2.tpl && !m_pcEncCfg->useTg2Tpl() )
+  {
+    msg.log( VVENC_WARNING, "VVENC_TG2_TPL is ignored: it needs BIM 1 (the CU tree), constant QP or two-pass rate control, and PerceptQPA, FlatInterQP and CuTreePicStrength off\n" );
+  }
+  if( m_pcEncCfg->m_tg2.varBoost > 0 && !m_pcEncCfg->useTg2VarBoost() )
+  {
+    msg.log( VVENC_WARNING, "VVENC_TG2_VARBOOST is ignored: it needs PerceptQPA and LumaLevelToDeltaQP off, and BIM off or VVENC_TG2_TPL with BIM 1\n" );
+  }
+  if( m_pcEncCfg->m_tg2.qpCompress > 0.0 && !m_pcEncCfg->useTg2Tpl() )
+  {
+    msg.log( VVENC_WARNING, "VVENC_TG2_QPCOMPRESS does nothing without VVENC_TG2_TPL: the fork's factor acts on the TPL ratio\n" );
+  }
+  const Tg2Probes& tg2 = m_pcEncCfg->m_tg2;
+  if( ( tg2.uniPred || tg2.ifs || tg2.noisyAlfOff || tg2.tfVq ) && ( !tg2.noise || !m_pcEncCfg->m_vvencMCTF.MCTF ) )
+  {
+    msg.log( VVENC_WARNING, "VVENC_TG2_UNIPRED / IFS / NOISY_ALF and TF_VQ's noisy rule do nothing without VVENC_TG2_NOISE and MCTF: no picture is noisy\n" );
+  }
+  if( tg2.altDlf && m_pcEncCfg->m_bLoopFilterDisable )
+  {
+    msg.log( VVENC_WARNING, "VVENC_TG2_ALTDLF does nothing with the deblocking filter disabled\n" );
+  }
+  if( tg2.altDlf && tg2.iDeblock )
+  {
+    msg.log( VVENC_WARNING, "VVENC_TG2_IDEBLOCK is ignored with VVENC_TG2_ALTDLF\n" );
+  }
 
   if (m_pcEncCfg->m_costMode==VVENC_COST_SEQUENCE_LEVEL_LOSSLESS || m_pcEncCfg->m_costMode==VVENC_COST_LOSSLESS_CODING)
   {
@@ -1434,7 +1467,8 @@ void EncGOP::xInitPPS(PPS &pps, const SPS &sps) const
   }
   pps.sliceChromaQpFlag                 = bChromaDeltaQPEnabled;
   pps.outputFlagPresent                 = false;
-  pps.deblockingFilterOverrideEnabled   = !m_pcEncCfg->m_loopFilterOffsetInPPS;
+  // tune grain v2 probes VVENC_TG2_IDEBLOCK and VVENC_TG2_ALTDLF: slices carry their own offsets (EncSlice::xInitSliceLambdaQP)
+  pps.deblockingFilterOverrideEnabled   = !m_pcEncCfg->m_loopFilterOffsetInPPS || m_pcEncCfg->m_tg2.iDeblock || m_pcEncCfg->m_tg2.altDlf;
   pps.deblockingFilterDisabled          = m_pcEncCfg->m_bLoopFilterDisable;
 
   if (! pps.deblockingFilterDisabled)
@@ -1472,7 +1506,9 @@ void EncGOP::xInitPPS(PPS &pps, const SPS &sps) const
                                    || pps.deblockingFilterBetaOffsetDiv2[COMP_Cr] != pps.deblockingFilterBetaOffsetDiv2[COMP_Y]
                                    || pps.deblockingFilterTcOffsetDiv2[COMP_Cb] != pps.deblockingFilterTcOffsetDiv2[COMP_Y]
                                    || pps.deblockingFilterTcOffsetDiv2[COMP_Cr] != pps.deblockingFilterTcOffsetDiv2[COMP_Y]);
-    pps.usePPSChromaTool = chromaQPOffsetNotZero || chromaDbfOffsetNotAsLuma;
+    // VVENC_TG2_ALTDLF gives Cb and Cr slice offsets of their own: without this flag the slice header carries none and a
+    // decoder filters chroma with luma's
+    pps.usePPSChromaTool = chromaQPOffsetNotZero || chromaDbfOffsetNotAsLuma || m_pcEncCfg->m_tg2.altDlf;
   }
 
   pps.numRefIdxL0DefaultActive = std::max( m_gopCfg->getDefaultNumActive( 0 ), 1 );
@@ -2492,6 +2528,12 @@ void EncGOP::xInitFirstSlice( Picture& pic, const PicList& picList, bool isEncod
 
     slice->picHeader->cuQpDeltaSubdivInter = m_pcEncCfg->m_usePerceptQPA ? 0 : cuLumaQpSubdiv;
     slice->picHeader->cuQpDeltaSubdivIntra = cuLumaQpSubdiv;
+    if( m_pcEncCfg->useTg2BlockQps() )
+    {
+      // quantization groups of 64x64 inside a larger CTU, the fork's superblock: two subdivisions per quad split
+      const uint32_t subdiv = 2 * std::max( 0, floorLog2( m_pcEncCfg->m_CTUSize ) - TG2_BLOCK_QP_UNIT_LOG2 );
+      slice->picHeader->cuQpDeltaSubdivInter = slice->picHeader->cuQpDeltaSubdivIntra = subdiv;
+    }
   }
   if( slice->pps->chromaQpOffsetListLen > 0)
   {
@@ -2807,6 +2849,32 @@ int EncGOP::xWriteParameterSets( Picture& pic, AccessUnitList& accessUnit, HLSWr
   if ((( slice->vps->maxLayers > 1 && IrapOrGdrAu) || m_pcEncCfg->m_AccessUnitDelimiter) && !slice->nuhLayerId )
   {
     xWriteAccessUnitDelimiter( accessUnit, slice, IrapOrGdrAu, hlsWriter );
+  }
+
+  // Tune grain v2 probe VVENC_TG2_QM: the picture's scaling lists. This runs in decoding order, so the parameter set
+  // ids are given and the lists sent in that order (Tg2ScalingListApsIds).
+  if( sps.scalingListEnabled )
+  {
+    bool      send  = false;
+    const int apsId = m_tg2ScalingListApsIds.assign( pic.tg2QmLevels, slice->TLayer, slice->isIRAP(), send );
+    slice->picHeader->explicitScalingListEnabled = true;
+    slice->picHeader->scalingListApsId           = apsId;
+    for( Slice* picSlice : pic.slices )
+    {
+      picSlice->explicitScalingListUsed = true;
+    }
+    if( send )
+    {
+      Tg2ScalingLists lists;
+      tg2BuildScalingLists( pic.tg2QmLevels, lists );
+      APS aps;
+      aps.apsId           = apsId;
+      aps.apsType         = SCALING_LIST_APS;
+      aps.temporalId      = slice->TLayer;
+      aps.chromaPresent   = sps.chromaFormatIdc != CHROMA_400;
+      aps.tg2ScalingLists = &lists;
+      actualTotalBits += xWriteAPS( accessUnit, &aps, hlsWriter, VVENC_NAL_UNIT_PREFIX_APS );
+    }
   }
 
   // send ALF APS

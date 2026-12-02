@@ -189,10 +189,13 @@ private:
 
   double  xGetQPForPicture    ( const Slice* slice );
   int     xGetQPForPicture    ( const Slice* slice, const int baseQP );
-  int     xGetCuTreePicQpOffset( const Slice* slice, const int baseQP );
+  int     xGetCuTreePicQpOffset( const Slice* slice, const int baseQP, const int levelQP );
+  int     xTg2LumaBiasQpDiff  ( const Slice* slice, const int qp ) const;
+  void    xInitTg2Picture     ( Picture* pic, const Slice* slice ) const;
 
 public:
   static int getCascadeQP     ( const VVEncCfg& encCfg, const GOPEntry& gopEntry, const bool isIntra, int qp, const int lumaQpBDOffset );
+  static int getTg2LeafQP     ( const VVEncCfg& encCfg, int qp, const int lumaQpBDOffset );
   static int getLowestInterQP ( const VVEncCfg& encCfg, const int baseQP );
   static double getPsyRdStrength( const VVEncCfg& encCfg, const Slice& slice );
   static double getPsyRdoqStrength( const VVEncCfg& encCfg, const Slice& slice );

@@ -46,6 +46,7 @@ POSSIBILITY OF SUCH DAMAGE.
 #pragma once
 
 #include "vvenc/vvencCfg.h"
+#include "CommonLib/Tg2Probes.h"
 
 #define VVENC_MAX_NUM_INTENSITIES             256
 #define VVENC_VERY_LOW_QP                     16   // below it the source's own detail survives quantisation
@@ -86,6 +87,20 @@ struct VVEncCfg : public vvenc_config
   // MCTF (with CuTreePicStrength from its own look-ahead too) and the CTU offsets from its own look-ahead.
   bool hasBlockQpOffsets() const { return m_blockImportanceMapping > 0; }
   bool useCuTree()         const { return m_blockImportanceMapping == 1; }
+  // Tune grain v2 probe VVENC_TG2_TPL: the picture QPs and block QP offsets of the fork's TPL rules, from the CU tree's
+  // dependency model (BIM 1) in place of its own QP offsets and of the QP cascade. At constant QP and in two-pass rate
+  // control, whose QP is the level of the pictures nothing depends on with the picture offset added after it
+  // (EncSlice::xGetCuTreePicQpOffset); not in one-pass rate control, whose look-ahead encoder would differ.
+  bool useTg2Tpl()         const { return m_tg2.tpl && useCuTree() && !m_usePerceptQPA && !m_flatInterQP && m_cuTreePicStrength == 0
+                                          && ( m_RCTargetBitrate == 0 || m_RCNumPasses == 2 ); }
+  // Tune grain v2 probes VVENC_TG2_VARBOOST and VVENC_TG2_TPL: they set the QP of every 64x64 block, so they run only
+  // where no other tool sets block QPs (the CU tree's own offsets are replaced by the TPL probe's)
+  bool useTg2BlockQps()    const
+  {
+    const bool otherBlockQps = m_usePerceptQPA || m_lumaLevelToDeltaQPEnabled == 1 || ( hasBlockQpOffsets() && !useTg2Tpl() );
+    return ( m_tg2.varBoost > 0 || useTg2Tpl() ) && !otherBlockQps;
+  }
+  bool useTg2VarBoost()    const { return m_tg2.varBoost > 0 && useTg2BlockQps(); }
 
   bool      m_stageParallelProc;
   bool      m_salienceBasedOpt;
@@ -114,6 +129,7 @@ struct VVEncCfg : public vvenc_config
   double    psyRdStrength( double pictureScale ) const;   // the same for a picture whose strength is scaled (EncSlice::getPsyRdStrength)
   double    psyRdoqStrength( double pictureScale ) const;   // psy-rdoq's (EncSlice::getPsyRdoqStrength)
   double    m_psyRdoqStrength;  // psy-rdoq's strength in DepQuant, decoded from the multiplier m_psyRdoqStrengthVal (0: off)
+  Tg2Probes m_tg2;              // tune grain v2 DEV probes, from the VVENC_TG2_* environment variables (all off without them)
 
 
 private:

@@ -709,11 +709,68 @@ void Quant::xSetFlatScalingList(uint32_t list, uint32_t sizeX, uint32_t sizeY, i
   quantcoeff   = getQuantCoeff(list, qp, sizeX, sizeY);
   dequantcoeff = getDequantCoeff(list, qp, sizeX, sizeY);
 
+  const int scalingListId = m_tg2ScalingLists ? tg2ScalingListId( std::max( sizeX, sizeY ), list ) : -1;
+  if( scalingListId >= 0 )
+  {
+    // Tune grain v2 probe VVENC_TG2_QM: the tables of a signalled scaling list. The decoder scales a level by
+    // entry x levelScale (H.266 8.7.3, entry 16 = no change); the quantizer divides by the entry.
+    const int width  = g_scalingListSizeX[sizeX];
+    const int height = g_scalingListSizeX[sizeY];
+    for( int y = 0; y < height; y++ )
+    {
+      for( int x = 0; x < width; x++ )
+      {
+        const int entry = m_tg2ScalingLists->entryOfCoeff( scalingListId, x, y, sizeX, sizeY );
+        *quantcoeff++   = ( quantScales << LOG2_SCALING_LIST_NEUTRAL_VALUE ) / entry;
+        *dequantcoeff++ = ( invQuantScales >> LOG2_SCALING_LIST_NEUTRAL_VALUE ) * entry;
+      }
+    }
+    return;
+  }
+
   for(i=0;i<num;i++)
   {
     *quantcoeff++ = quantScales;
     *dequantcoeff++ = invQuantScales;
   }
+}
+
+// VVC's scaling list of a block (H.266 Table 38) from the log2 of its longer side and VVenC's list type (intra Y, Cb,
+// Cr, then inter Y, Cb, Cr; getScalingListType); -1: no list (block shapes that do not exist)
+int tg2ScalingListId( int log2LongerSide, int listType )
+{
+  const bool chroma = listType % MAX_NUM_COMP != 0;
+  switch( log2LongerSide )
+  {
+  case 1:  return chroma ? listType % MAX_NUM_COMP - 1 : -1;   // 2x2: one list per chroma component (inter blocks only)
+  case 2:  return 2 + listType;
+  case 3:  return 8 + listType;
+  case 4:  return 14 + listType;
+  case 5:  return 20 + listType;
+  case 6:  return chroma ? 20 + listType : 26 + listType / MAX_NUM_COMP;   // chroma: its 32x32 list
+  default: return -1;
+  }
+}
+
+void Quant::adoptScalingListsOf( const Quant* owner )
+{
+  CHECK( m_isScalingListOwner && m_scalingListEnabled, "a quantizer that owns scaling-list tables cannot adopt others" );
+  xInitScalingList( owner, true );
+}
+
+// Tune grain v2 probe VVENC_TG2_SHARPQ. The fork (md_config_process.c 103-125) raises the rounding of its plain quantizer
+// (quantize_b) and lowers its dead zone by the same amount for the quantizer indices below a reference index. It builds
+// these tables once, at the first picture (initial_rc_process.c 802-813), so the reference is the configured quantizer,
+// that of the pictures nothing depends on, for the whole sequence. Here: the one rounding offset of the plain quantizer,
+// for blocks coded below that QP (the fork's 48 / 128 against VVenC's 171 / 512 and 85 / 512: the fork's change is added
+// to VVenC's own offset). 1 / 128 of a step is 4 / 512.
+// In the fork the plain quantizer codes the candidates of an early mode-decision stage only (md_stage_1, without RDOQ);
+// the levels of the stream come from RDOQ. Here it codes what RDOQ does not: blocks 2 samples wide or high, and transform
+// skip without RDOQTS. In two-pass rate control the reference is the picture's level, which the rate control moves.
+int Quant::xTg2SharpnessRounding512( const TransformUnit& tu ) const
+{
+  const int picRefQp = tu.cs->picture->tg2SharpRefQp;
+  return 4 * tg2SharpnessRounding128( tu.cu->qp, picRefQp >= 0 ? picRefQp : m_tg2Tools.sharpnessRefQp, m_tg2Tools.sharpness );
 }
 
 
@@ -818,7 +875,9 @@ void Quant::quant(TransformUnit& tu, const ComponentID compID, const CCoeffBuf& 
     const int iQBits = QUANT_SHIFT + cQP.per(useTransformSkip) + (useTransformSkip ? 0 : iTransformShift);
     // QBits will be OK for any internal bit depth as the reduction in transform shift is balanced by an increase in Qp_per due to QpBDOffset
 
-    const int64_t iAdd = int64_t(tu.cs->slice->isIRAP() ? 171 : 85) << int64_t(iQBits - 9);
+    // the fork clips its rounding at two quantizer steps (256 / 128)
+    const int     rounding512 = std::min( 1024, ( tu.cs->slice->isIRAP() ? 171 : 85 ) + ( m_tg2Tools.sharpness > 0 ? xTg2SharpnessRounding512( tu ) : 0 ) );
+    const int64_t iAdd = int64_t(rounding512) << int64_t(iQBits - 9);
     const int qBits8 = iQBits - 8;
 
     int lastScanPos = -1;
@@ -827,9 +886,13 @@ void Quant::quant(TransformUnit& tu, const ComponentID compID, const CCoeffBuf& 
       xQuant(tu,compID,piCoef,piQCoef,uiAbsSum,lastScanPos,deltaU,defaultQuantisationCoefficient,iQBits,iAdd,entropyCodingMinimum,entropyCodingMaximum,cctx.signHiding(),m_thrVal);
     else
     {
-      const uint32_t lfnstIdx = tu.cu->lfnstIdx;
-      const int maxNumberOfCoeffs = lfnstIdx > 0 ? ( ( ( uiWidth == 4 && uiHeight == 4 ) || ( uiWidth == 8 && uiHeight == 8 ) ) ? 8 : 16 ) : piQCoef.area();
+      // With scaling lists, which only the tune grain v2 probe VVENC_TG2_QM turns on. The scan positions that can hold
+      // a level: 8 or 16 after LFNST, else the 32 x 32 low frequencies, which is all the block's scan covers.
+      const int maxNumberOfCoeffs = isLfnstApplied ? ( ( ( uiWidth == 4 && uiHeight == 4 ) || ( uiWidth == 8 && uiHeight == 8 ) ) ? 8 : 16 )
+                                                   : std::min<int>( uiWidth, JVET_C0024_ZERO_OUT_TH ) * std::min<int>( uiHeight, JVET_C0024_ZERO_OUT_TH );
 
+      uiAbsSum    = 0;
+      lastScanPos = maxNumberOfCoeffs - 1;   // where the search for the last level below starts
       piQCoef.memset( 0 );
       for (int uiScanPos = 0; uiScanPos < maxNumberOfCoeffs; uiScanPos++ )
       {

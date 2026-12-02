@@ -49,6 +49,7 @@ POSSIBILITY OF SUCH DAMAGE.
 #include "Mv.h"
 #include "Unit.h"
 #include "Slice.h"
+#include "Tg2Probes.h"
 
 #include <math.h>
 
@@ -360,6 +361,14 @@ private:
   double                  m_dCostIBC;
   double                  m_psyStrength = 0;          // psy-rd strength, 0: off
   double                  m_psyRecCredit = 1.0;       // share of the reconstruction's energy psy-rd credits
+  // tune grain v2 DEV probes (Tg2Probes.h), set for each slice by setTg2Slice; all 0: off
+  double                  m_tg2AcBias     = 0.0;      // AC bias of the slice's pictures in the full-RD distortion
+  double                  m_tg2AcBiasFast = 0.0;      // the same in the SATD candidate lists
+  double                  m_tg2AcRate     = 0.0;      // AC bias of the rate credit
+  int                     m_tg2TxBias     = 0;        // Tg2Probes::txBias
+  int                     m_tg2TxBiasLevel = 1;       // Tg2Probes::txBiasLevel, the fork's --tx-bias
+  bool                    m_tg2TxBiasFast = false;    // the TX-bias factor in the SATD candidate lists too
+  int                     m_tg2TemporalId = 0;        // the slice's temporal layer (TX bias weighs intra blocks by it)
 public:
   RdCost();
   virtual ~RdCost();
@@ -412,6 +421,30 @@ public:
   // the sum over the area's whole 8x8 blocks of | E_org - E_rec | (no strength, lambda or credit): SAO weighs its changes
   int64_t       getPsyEnergyGap     ( const Picture& pic, const CompArea& area, const CPelBuf& rec, int bitDepth ) const;
   double        getPsyLostShare     ( const Picture& pic, int bitDepth ) const;
+
+  // Tune grain v2 DEV probes (Tg2Probes.h): AC bias and TX bias of SVT-AV1-HDR's film-grain tune. Separate from the
+  // psy-rd above, which they do not touch.
+  void          setTg2Slice         ( const Tg2Probes& probes, bool intraSlice, int temporalId );
+  bool          useTg2Dist          ()                            const { return m_tg2AcBias > 0.0 || m_tg2TxBias > 0; }
+  bool          useTg2AcBiasFast    ()                            const { return m_tg2AcBiasFast > 0.0; }
+  bool          useTg2AcRate        ()                            const { return m_tg2AcRate > 0.0; }
+  // The full-RD distortion of a transform block: its SSE (as getDistPart returns it) with the TX-bias factors of the
+  // block's CU, plus the AC-bias term of the reconstruction rec, or rec + resi when resi is given (not clipped)
+  Distortion    getTg2Dist          ( Distortion sse, const CodingUnit& cu, const CompArea& block, const CPelBuf& org, const CPelBuf& rec, const CPelBuf& resi = CPelBuf() ) const;
+  // its two parts
+  Distortion    scaleTg2TxBias      ( Distortion sse, const CodingUnit& cu, const CompArea& block ) const;
+  Distortion    getTg2AcBiasDist    ( const CPelBuf& org, const CPelBuf& rec, const CPelBuf& resi, ComponentID compID ) const { return xTg2AcBiasDist( org, rec, resi, compID, m_tg2AcBias ); }
+  // the AC-bias term of a luma prediction for a SATD candidate list whose cost is distortion + sadLambda x bits
+  double        getTg2AcBiasFastCost( const CPelBuf& org, const CPelBuf& pred, double sadLambda ) const;
+  // what the TX-bias factor of an inter candidate adds to its cost in such a list (0 for a candidate without a factor)
+  double        getTg2TxBiasFastCost( const CodingUnit& cu, const CPelBuf& org, const CPelBuf& pred, int bitDepth, double sadLambda );
+  // the rate credit of a luma transform block's levels in fractional bits (never more than what keeps one unit of bits)
+  uint64_t      applyTg2AcRate      ( uint64_t fracBits, const TransformUnit& tu ) const;
+  // the sum over the block's 8x8 (4x4) tiles of | AC energy of org - AC energy of rec (+ resi) |, in the fork's 10-bit units
+  static int64_t getTg2EnergyGap    ( const CPelBuf& org, const CPelBuf& rec, const CPelBuf& resi );
+private:
+  Distortion    xTg2AcBiasDist      ( const CPelBuf& org, const CPelBuf& rec, const CPelBuf& resi, ComponentID compID, double acBias ) const;
+public:
 
   void          setDistParam        ( DistParam &rcDP, const CPelBuf& org, const Pel* piRefY , int iRefStride, int bitDepth, ComponentID compID, int subShiftMode = 0, int useHadamard = 0 );
   DistParam     setDistParam        ( const CPelBuf& org, const CPelBuf& cur, int bitDepth, DFunc dfunc );

@@ -2517,6 +2517,12 @@ bool EncAdaptiveLoopFilter::isSkipAlfForFrame( const Picture& pic ) const
   {
     return true;
   }
+  // tune film probe VVENC_TG2_NOISY_ALF: no ALF and no CCALF on a noisy picture, as the fork switches its loop
+  // restoration off there (noise_adaptive_filtering 4: Globals/enc_handle.c 3484-3487)
+  if( m_encCfg->m_tg2.noisyAlfOff && pic.tg2Noisy )
+  {
+    return true;
+  }
 
   return false;
 }

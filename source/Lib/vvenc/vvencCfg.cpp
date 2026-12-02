@@ -55,6 +55,7 @@ POSSIBILITY OF SUCH DAMAGE.
 #include "EncoderLib/EncCfg.h"
 
 #include <math.h>
+#include <cstdlib>
 #include <thread>
 #include <iomanip>
 
@@ -753,9 +754,80 @@ static bool canStartLaterGops( const vvenc_config *c )
       && ! rateCap;
 }
 
+// The number in a tune grain v2 environment variable, or valueIfUnset
+static int tg2EnvInt( const char* name, int valueIfUnset )
+{
+  const char* text = std::getenv( name );
+  return text && *text ? std::atoi( text ) : valueIfUnset;
+}
+
+// Tune grain v2 DEV probe VVENC_TG2_RECIPE=grain | film (CommonLib/Tg2Probes.h): the parts of the forks' tunes that are
+// settings of this encoder (grain: SVT-AV1-HDR --tune 6 on Tritium's defaults; film: SVT-AV1-Essential's film tune),
+// set before the checks below and before the parameter sets are made; the probes themselves are switched on in
+// Tg2Probes::fromEnvironment. They replace what the preset or the caller set. QPA stays the caller's (--qpa 0): the
+// recipes' block QPs need it off.
+static void tg2ApplyRecipe( vvenc_config *c, const vvenc::Tg2Recipe recipe )
+{
+  // The forks' quantizer tools (sharp-tx, light RDOQ, noise normalization) are defined on a quantizer that decides
+  // every coefficient on its own: no dependent quantization, and RDOQ in its classic form on every transform block
+  // (RDOQ 2 and SelectiveRDOQ are fast versions that skip blocks; sign data hiding changes levels after RDOQ).
+  // VVENC_TG2_DEPQUANT=1 keeps the caller's quantizer settings.
+  if( tg2EnvInt( "VVENC_TG2_DEPQUANT", 0 ) == 0 )
+  {
+    c->m_DepQuantEnabled       = false;
+    c->m_RDOQ                  = 1;
+    c->m_useSelectiveRDOQ      = 0;
+    c->m_SignDataHidingEnabled = false;
+    c->m_keepHighBand          = 0;       // a weight in the trellis of dependent quantization
+  }
+  // TPL (VVENC_TG2_TPL) runs on the CU tree's dependency model, which has its own motion search; its own QP offsets
+  // (CuTreeStrength, CuTreePicStrength) are replaced by the fork's rules
+  c->m_blockImportanceMapping = 1;
+  c->m_cuTreePicStrength      = 0;
+
+  if( recipe == vvenc::Tg2Recipe::grain )
+  {
+    // tune 6 turns off the temporal filter, CDEF and loop restoration (enc_handle.c 5399-5401): MCTF's filtering, and
+    // the in-loop filters after deblocking
+    c->m_vvencMCTF.MCTF        = 0;
+    c->m_bUseSAO               = false;
+    c->m_alf                   = false;
+    c->m_ccalf                 = false;
+    c->m_ccalfOnly             = 0;
+  }
+  else
+  {
+    // the film tune keeps its temporal filter (VVENC_TG2_TF sets its strength; no level tilt, a raise of VVenC's
+    // own) and CDEF, whose place SAO has; loop restoration is off on noisy pictures only (VVENC_TG2_NOISY_ALF), so
+    // ALF and CCALF stay as the caller has them
+    if( c->m_vvencMCTF.MCTF == 0 )
+    {
+      c->m_vvencMCTF.MCTF = 2;
+    }
+    c->m_vvencMCTF.MCTFLevelTilt = 0;
+    c->m_bUseSAO                 = true;
+  }
+
+  // overrides of the filter settings: VVENC_TG2_MCTF=<0..2>, VVENC_TG2_SAO=<0|1>, VVENC_TG2_ALF=<0|1> (0: CCALF off too)
+  c->m_vvencMCTF.MCTF = std::min( 2, std::max( 0, tg2EnvInt( "VVENC_TG2_MCTF", c->m_vvencMCTF.MCTF ) ) );
+  c->m_bUseSAO        = tg2EnvInt( "VVENC_TG2_SAO", c->m_bUseSAO ? 1 : 0 ) != 0;
+  const int alf       = tg2EnvInt( "VVENC_TG2_ALF", -1 );
+  if( alf >= 0 )
+  {
+    c->m_alf       = alf != 0;
+    c->m_ccalf     = c->m_ccalf && c->m_alf;
+    c->m_ccalfOnly = c->m_alf ? c->m_ccalfOnly : 0;
+  }
+}
+
 VVENC_DECL bool vvenc_init_config_parameter( vvenc_config *c )
 {
   c->m_confirmFailed = false;
+  const vvenc::Tg2Recipe tg2Recipe = vvenc::Tg2Probes::recipeOfEnvironment();
+  if( tg2Recipe != vvenc::Tg2Recipe::none )
+  {
+    tg2ApplyRecipe( c, tg2Recipe );
+  }
 
   // check for valid base parameter
   vvenc_confirmParameter( c,  (c->m_SourceWidth <= 0 || c->m_SourceHeight <= 0), "Input resolution not set");
