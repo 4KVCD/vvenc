@@ -234,51 +234,36 @@ private:
   // grain with it: the decoded grain's standard deviation changed by 3.3 % between neighbouring pictures in the median
   // and by more than 8.6 % between one pair in 20. The intervals of a new analysis are summed from the kept spectra,
   // so a pool does not start over with them.
-  // The frequency model's scaling factor (--fga 2) is the lowest of the fits to single pictures of the pool
-  // (lowestPictureFit; which ones: LOST_GRAIN_POOL_SPAN): the picture is one of them, so it never gets more than the
-  // tolerance above what it lost itself, and the pictures around it, whose pools hold mostly the same pictures, get
-  // the same. Fitted to the pool's sum alone, the two of three Top Gun pictures that lost less had 1.10-1.13 of their
-  // lost amplitude at periods of 6.25-3.125 samples, and a picture of the lowest temporal layers, whose nearest coded
-  // pictures are those of the group of pictures before it, 30 and more pictures away, got what those had lost: on
-  // motion96 (Top Gun, high motion; replayed on a real encode's spectra) a group's first picture had lost 2.4 at
-  // periods of 50-25 samples and its pool 5.7, and it got a scaling factor of 119 between neighbours at 75-84.
-  // A single picture's fit is to the most its tiles say it lost, their mean plus two standard errors
-  // (FGAnalyzer::lostGrainPowerAtMost): it lowers the fit only by what the error of its own measurement does not
-  // explain. Fitted to the tiles' means, the lowest of 8 fits was also the lowest of 8 errors. In real encodes at
-  // QP 31 (pictures 120 to 239 of four 10 s cuts: gangster_chase, 1080p; game_of_death, 3840x1632; motion96 and
-  // hangar, Top Gun) the single fits of a pool differ by 9.4 / 8.6 / 5.1 / 3.6 % (standard deviation, in amplitude)
-  // and one standard error is 4.9 / 2.9 / 2.1 / 0.9 % of a fit, so most of the difference is what the pictures lost.
-  // The lowest fit was 0.83 / 0.87 / 0.90 / 0.96 of the fit to the pool's sum and is 0.91 / 0.92 / 0.93 / 0.98 of
-  // it; the decoded grain's standard deviation changed by more than 21.6 / 31.4 / 11.4 / 1.9 % between one pair of
-  // neighbouring pictures in 20 and does by 17.5 / 30.0 / 10.1 / 2.1 %.
+  // Both models' scaling factor is the fit to the pool's sum, never above the fit to the sum of the pool's near
+  // pictures (LOST_GRAIN_POOL_SPAN). Fitted to the pool's sum alone, a picture of the lowest temporal layers, whose
+  // nearest coded pictures are those of the group of pictures before it, 30 and more pictures away, got what those
+  // had lost: on motion96 (Top Gun, high motion; replayed on a real encode's spectra) a group's first picture had lost
+  // 2.4 at periods of 50-25 samples and its pool 5.7, and it got a scaling factor of 119 between neighbours at 75-84.
   static constexpr size_t LOST_GRAIN_POOL = 8;
   // The pool's near pictures are those at most this many pictures away (the picture itself is one).
-  // --fga 2 fits only the near pictures alone (xLostGrainFittedAlone): those are the pictures whose pools hold this
-  // picture too. A far one counts in the pool's sum only: fitted alone, it lowered pictures far from it and not the
-  // ones between. On gangster_chase a layer-1 picture 16 pictures after a scene cut had lost less than the pictures
-  // before it (fitted alone: 114, the others 154-204) and took the scene's pictures 1 to 4, 6 and 8 to a scaling
-  // factor of 57 between pictures at 65-74.
-  // A picture without a near one (the first pictures coded of a group of pictures, of the lowest temporal layers) is
-  // coded before all the pictures around it, which are of higher layers than its own; what such pictures lose, only
-  // the far pictures of higher layers than its own tell, so those are fitted alone for it. With none fitted alone
-  // such a picture stood out above its neighbours where every third picture loses less (hangar, replayed: the
-  // scaling factor times the pattern's standard deviation changed by more than 3.5 % between one pair of
-  // neighbouring pictures in 20, against 2.1 %). A far picture of its own layer or of a lower one is coded with
-  // another quantizer and says nothing of them: on game_of_death the layer-0 picture of the group before (QP 20,
-  // fitted alone: 74, the pictures before it 88-118) took the next group's layer-0 and layer-1 pictures, which
-  // fitted alone had 112 and 96, to 74, and their decoded grain had a standard deviation of 2.18 and 2.09 between
-  // neighbours at 3.44-3.50 and 2.74-2.75 (now 2.93 and 2.78 between 3.63-3.68 and 2.89). With both rules the
-  // decoded grain's standard deviation changes by more than 15.8 / 17.4 / 10.3 / 2.1 % between one pair of
-  // neighbouring pictures in 20 on the four cuts above.
-  // The auto-regressive model's scaling factor (--fga 3) is the fit to the pool's sum, never above the fit to the sum
-  // of the pool's near pictures (that keeps the far pool of a picture of the lowest layers from giving it more than
-  // the near pictures lost). Not the lowest fit of single pictures: this model's scaling factors are small (21-26 on
-  // Top Gun at QP 31, --fga 2's are 57-63 there), so one step is 4 % of the grain, and the lowest fit moved by a step
-  // or two whenever a picture with a low fit entered or left the pool (the random access point that starts a scene
-  // had 22 where the pictures after it had 24, and its six nearest pictures and the next three of the lowest layers
-  // got 22 between neighbours at 23-24): the decoded grain's standard deviation changed by more than 9.1 % between
-  // one pair of neighbouring pictures in 20, against 3.8 % with the fit to the sums, whose grain was within 1.04 of
-  // the lost grain's amplitude at periods of 25 to 3.125 samples in the two pictures measured.
+  // Not the lowest fit of the near pictures each fitted alone, which --fga 2 used: a single picture has few tiles of an
+  // interval, and the lowest of several fits is the one whose tiles read the least lost grain, not what the pictures
+  // lost. On The Beekeeper's studio logo (extreme coarse colour grain, 4K HDR, QP 32) it put back 0.51-0.65 of the lost
+  // amplitude on dark luma (levels 128-255) and 0.12-0.32 on Cr; the fit to the near pictures' sum (with the tiles
+  // chosen by standing roughness, FGAnalyzer::lostGrainSpectra) puts back 0.82-0.96 and 0.50-0.98. The decoded
+  // grain's standard deviation, picture to picture over pictures 100 to 131 at QP 31, changes in the median / at most
+  // by 2.3 / 11.5 % on a Top Gun montage (0.8 / 9.2 % before), 6.9 / 41.2 % on gangster_chase (10.1 / 43.6 %),
+  // 0.5 / 8.7 % on The Beekeeper at 50:27 (0.3 / 3.7 %), 0.1 / 0.6 % on meridian_talk (0.1 / 0.3 %) and 2.9 / 12.1 %
+  // on game_of_death (unchanged). The synthesized grain steps more because it follows what each picture lost, which
+  // evens out what is seen: the fine energy of the picture with grain against the source's steps by 13.7 / 1.02 /
+  // 1.27 % on average over the whole Top Gun montage, The Beekeeper at 50:27 and gangster_chase (13.5 / 1.03 / 1.33 %
+  // before), and by at most 44 / 7.5 / 15 % (49 / 8.2 / 25 %); the montage's cascade, its mean by picture index modulo
+  // 8, spans 0.671-0.706 of the source's (0.568-0.618). More than the lost amplitude is put back on meridian_talk's
+  // darkest level (1.16 at periods of 6.25-3.125 samples, 1.15 before) and on two small levels: meridian_talk's with
+  // 83 tiles (1.25 at 3.125-1.4 samples, 0.94 before) and game_of_death's darkest, 40 tiles (1.43 at 12.5-6.25
+  // samples, 1.05 before).
+  // For --fga 3 the lowest single fit was worse still: this model's scaling factors are small (21-26 on Top Gun at
+  // QP 31, --fga 2's are 57-63 there), so one step is 4 % of the grain, and the lowest fit moved by a step or two
+  // whenever a picture with a low fit entered or left the pool (the random access point that starts a scene had 22
+  // where the pictures after it had 24, and its six nearest pictures and the next three of the lowest layers got 22
+  // between neighbours at 23-24): the decoded grain's standard deviation changed by more than 9.1 % between one pair
+  // of neighbouring pictures in 20, against 3.8 % with the fit to the sums, whose grain was within 1.04 of the lost
+  // grain's amplitude at periods of 25 to 3.125 samples in the two pictures measured.
   static constexpr int LOST_GRAIN_POOL_SPAN = 6;
   struct LostGrainFitted
   {
@@ -463,7 +448,6 @@ private:
   void xStoreLostGrainSpectra        ( Picture& pic ) const;
   static LostGrainState& xLostGrainStateOf( LostGrainStates& states, const Picture& pic, const Slice& slice );
   static std::vector<const LostGrainPicture*> xLostGrainPool( const std::deque<LostGrainPicture>& pictures );
-  static std::vector<char> xLostGrainFittedAlone   ( const std::vector<const LostGrainPicture*>& pool );
   void xScaleToLostGrain             ( LostGrainStates& states, const Picture& pic, const Slice& slice, SeiFgc& sei ) const;
   void xFitLostGrainAr               ( LostGrainState& state, int c, unsigned layer, int bitDepth, int log2ScaleFactor,
                                        const std::vector<FGAnalyzer::LostGrainPower>& power,
@@ -472,7 +456,7 @@ private:
   static int xBestLostGrainCutoffs   ( const LostGrainCosts& sums, int current );
   void xFitLostGrain                 ( LostGrainState& state, LostGrainCosts& costs, int c, unsigned layer, int bitDepth, bool chroma420,
                                        int log2ScaleFactor, const std::vector<FGAnalyzer::LostGrainPower>& power,
-                                       const std::vector<std::vector<FGAnalyzer::LostGrainPower>>& picturePower,
+                                       const std::vector<FGAnalyzer::LostGrainPower>& nearPower,
                                        const std::vector<FGAnalyzer::LostGrainBands>& bands, SeiFgc::CompModel& cm ) const;
   void xWriteLeadingSEIs              ( Picture& pic, AccessUnitList& accessUnit );
   void xWriteFilmGrainSegments        ( Picture& pic, AccessUnitList& accessUnit );

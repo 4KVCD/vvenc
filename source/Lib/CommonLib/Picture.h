@@ -147,8 +147,7 @@ struct LostGrainSpectrum
   static constexpr int DIRECTIONS = 2;
   int    mean8 = 0;
   int    tiles = 0;
-  double lost       [ BANDS ][ DIRECTIONS ] = {};   // the power of original minus reconstruction
-  double lostSquared[ BANDS ][ DIRECTIONS ] = {};   // the squares of the single tiles' powers: how far the tiles differ
+  double lost[ BANDS ][ DIRECTIONS ] = {};   // the power of original minus reconstruction
   // half the power of original minus the original of the picture before, of the temporalTiles tiles among them that
   // show their grain in it: there is a picture before, and nothing but the grain changed from it
   int    temporalTiles = 0;
@@ -163,9 +162,8 @@ struct LostGrainSpectrum
     {
       for( int d = 0; d < DIRECTIONS; d++ )
       {
-        lost       [ b ][ d ] += other.lost       [ b ][ d ];
-        lostSquared[ b ][ d ] += other.lostSquared[ b ][ d ];
-        temporal   [ b ][ d ] += other.temporal   [ b ][ d ];
+        lost    [ b ][ d ] += other.lost    [ b ][ d ];
+        temporal[ b ][ d ] += other.temporal[ b ][ d ];
       }
     }
   }
