@@ -45,6 +45,7 @@ POSSIBILITY OF SUCH DAMAGE.
     \brief    transform and quantization class
 */
 
+#include "PsyTimers.h"
 #include "Quant.h"
 #include "UnitTools.h"
 #include "ContextModelling.h"
@@ -720,7 +721,7 @@ void Quant::dequant(const TransformUnit& tu,
     const uint32_t uiLog2TrHeight = Log2(uiHeight);
     const int* piDequantCoef      = getDequantCoeff(scalingListType, QP_rem, uiLog2TrWidth, uiLog2TrHeight);
     CHECKD( piStride != uiWidth, "the levels of a block are in one row" );
-    xDeQuantScaled( piQCoef, piDequantCoef, piCoef, numSamplesInBlock, rightShift, inputMaximum, transformMaximum );
+    PSY_TIMED( DEQ_SCALED, xDeQuantScaled( piQCoef, piDequantCoef, piCoef, numSamplesInBlock, rightShift, inputMaximum, transformMaximum ) );
   }
   else
   {
@@ -976,10 +977,10 @@ void Quant::quant(TransformUnit& tu, const ComponentID compID, const CCoeffBuf& 
       {
         piQCoef.memset( 0 );
       }
-      uiAbsSum = xQuantScaled( piCoef.buf, piQuantCoeff, uiWidth, regionWidth, regionHeight, iQBits, iAdd, entropyCodingMaximum, piQCoef.buf, deltaU );
+      uiAbsSum = PSY_TIMED( Q_SCALED, xQuantScaled( piCoef.buf, piQuantCoeff, uiWidth, regionWidth, regionHeight, iQBits, iAdd, entropyCodingMaximum, piQCoef.buf, deltaU ) );
       if( uiAbsSum )
       {
-        lastScanPos = xLastLevelScanPos( piQCoef.buf, uiWidth, cctx.scan(), regionWidth * regionHeight, cctx.log2CGWidth(), cctx.log2CGHeight() );
+        lastScanPos = PSY_TIMED( LAST_SCAN, xLastLevelScanPos( piQCoef.buf, uiWidth, cctx.scan(), regionWidth * regionHeight, cctx.log2CGWidth(), cctx.log2CGHeight() ) );
       }
     }
     if (tu.cu->bdpcmM[toChannelType(compID)])
@@ -1058,7 +1059,7 @@ bool Quant::xNeedRDOQ(TransformUnit& tu, const ComponentID compID, const CCoeffB
   if( !enableScalingLists )
     return xNeedRdoq( piCoef.buf, efArea, defaultQuantisationCoefficient, iAdd, iQBits );
 
-  return xNeedRdoqScaled( piCoef.buf, piQuantCoeff, efArea, iAdd, iQBits );
+  return PSY_TIMED( NEED_RDOQ_SCALED, xNeedRdoqScaled( piCoef.buf, piQuantCoeff, efArea, iAdd, iQBits ) );
 }
 
 } // namespace vvenc

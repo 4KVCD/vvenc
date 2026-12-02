@@ -40,6 +40,7 @@ POSSIBILITY OF SUCH DAMAGE.
 
 ------------------------------------------------------------------------------------------- */
 
+#include "PsyTimers.h"
 #include "DepQuant.h"
 #include "DepQuantDecide.h"
 #include "TrQuant.h"
@@ -1616,8 +1617,8 @@ bool DepQuant::xTg2IsNearFlatChroma( const TransformUnit& tu, const ComponentID 
   {
     // the levels clipped to 16 bits, which none of the tests below can tell from the unclipped ones
     TCoeffSig levels[MAX_TB_SIZEY * JVET_C0024_ZERO_OUT_TH];   // the region's rows at the block's stride
-    xQuantNearest( coeff, nullptr, int( qScale ), area.width, regionWidth, regionHeight, stepShift, std::numeric_limits<TCoeffSig>::max(), levels );
-    numToLast = xLastLevelScanPos( levels, area.width, scan, regionWidth * regionHeight, log2Sbb[0], log2Sbb[1] ) + 1;
+    PSY_TIMED( Q_NEAREST, xQuantNearest( coeff, nullptr, int( qScale ), area.width, regionWidth, regionHeight, stepShift, std::numeric_limits<TCoeffSig>::max(), levels ) );
+    numToLast = PSY_TIMED( LAST_SCAN, xLastLevelScanPos( levels, area.width, scan, regionWidth * regionHeight, log2Sbb[0], log2Sbb[1] ) ) + 1;
   }
   const int64_t dcLevel = levelOf( coeff[0] );
   return numToLast > 0 && ( ( dcLevel <= 1 && numToLast <= numCoeffs / 16 ) || ( dcLevel <= 4 && numToLast <= 1 ) );

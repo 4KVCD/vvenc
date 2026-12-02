@@ -43,6 +43,7 @@ OF SUCH DAMAGE.
     \brief    DEV probes of the tune-grain-v2 port (SVT-AV1-HDR's film-grain tune, as carried in Tritium)
 */
 
+#include "PsyTimers.h"
 #include "Tg2Probes.h"
 #include "Tg2QmStore.h"
 #include "Buffer.h"
@@ -617,7 +618,7 @@ static void measureVarBoostUnit( const int16_t* luma, ptrdiff_t stride, int widt
     const int inside = y + VAR_BOOST_SUBBLOCK <= height ? insidePerRow : 0;
     if( inside > 0 )
     {
-      g_pelBufOP.blockSumsShifted8x8( luma + y * stride + unitLeft, stride, inside, shiftTo8Bit, sums + first, sumSquares + first );
+      PSY_TIMED( BLOCK_SUMS8, g_pelBufOP.blockSumsShifted8x8( luma + y * stride + unitLeft, stride, inside, shiftTo8Bit, sums + first, sumSquares + first ) );
     }
     for( int col = inside; col < VAR_BOOST_SUBBLOCKS_PER_ROW; col++ )
     {
@@ -741,7 +742,7 @@ int tg2NoiseLevelFp16( const int16_t* plane, ptrdiff_t stride, int width, int he
   static constexpr int64_t SQRT_PI_BY_2_FP16 = 82137;   // temporal_filtering.h 20
   static constexpr int     SMOOTH_THRESHOLD  = 16;      // temporal_filtering.h 21: fewer smooth samples, no estimate
   int64_t sum = 0, num = 0;
-  g_pelBufOP.smoothLaplacianSums( plane, stride, width, height, bitDepth, EDGE_THRESHOLD, sum, num );
+  PSY_TIMED( SMOOTH_LAP, g_pelBufOP.smoothLaplacianSums( plane, stride, width, height, bitDepth, EDGE_THRESHOLD, sum, num ) );
   return num < SMOOTH_THRESHOLD ? -65536 : int( ( sum * SQRT_PI_BY_2_FP16 ) / ( 6 * num ) );
 }
 
@@ -829,7 +830,7 @@ int tg2LumaBiasQIndex( int qIndex, int avgLuma8, int temporalId, int bias )
 // The fork averages its 1 / 16 decimated plane (pic_analysis_process.c 531-593); every sample here, under one level apart
 int tg2AvgLuma8( const int16_t* luma, ptrdiff_t stride, int width, int height, int bitDepth )
 {
-  return int( g_pelBufOP.sumShifted( luma, stride, width, height, bitDepth - 8 ) / ( int64_t( width ) * height ) );
+  return int( PSY_TIMED( SUM_SHIFTED, g_pelBufOP.sumShifted( luma, stride, width, height, bitDepth - 8 ) ) / ( int64_t( width ) * height ) );
 }
 
 int tg2SvtPictureQp( int sliceQp )

@@ -49,6 +49,7 @@ POSSIBILITY OF SUCH DAMAGE.
     arXiv:2108.11586, 2021 (https://arxiv.org/abs/2108.11586). The equation numbers in the comments refer to it.
 */
 
+#include "CommonLib/PsyTimers.h"
 #include "CuTree.h"
 #include "EncSlice.h"
 #include "RateCtrl.h"
@@ -1647,8 +1648,8 @@ void CuTree::xSetTg2TplQps( const Frame& frame, Picture* pic ) const
     if( by1 - by0 == blksPerUnit )
     {
       const size_t row = size_t( by0 ) * m_blkWidth;
-      m_unitSums[m_blkSizeIdx]( &frame.propDist[row], &frame.propRate[row], &frame.distRec[row], m_blkWidth, m_lambdaLeaf,
-                                fullUnitsPerRow, unitDep.data(), unitDist.data() );
+      PSY_TIMED( UNIT_SUMS, m_unitSums[m_blkSizeIdx]( &frame.propDist[row], &frame.propRate[row], &frame.distRec[row], m_blkWidth, m_lambdaLeaf,
+                                fullUnitsPerRow, unitDep.data(), unitDist.data() ) );
       unitX = fullUnitsPerRow;
     }
     for( ; unitX < unitsPerRow; unitX++ )

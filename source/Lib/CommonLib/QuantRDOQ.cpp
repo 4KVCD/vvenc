@@ -44,6 +44,7 @@ POSSIBILITY OF SUCH DAMAGE.
     \brief    transform and quantization class
 */
 
+#include "PsyTimers.h"
 #include "QuantRDOQ.h"
 #include "UnitTools.h"
 #include "ContextModelling.h"
@@ -510,8 +511,8 @@ struct QuantRDOQ::Tg2QuantScale
 TCoeff QuantRDOQ::xTg2NearestLevels( const Tg2QuantScale& quantScale, const CoeffCodingContext& cctx, const CCoeffBuf& pSrc, TCoeffSig* level )
 {
   CHECKD( pSrc.stride != pSrc.width, "coefficients and levels share the block's raster" );
-  TCoeff absSum = xQuantNearest( pSrc.buf, quantScale.scaleOfPos, quantScale.scale, pSrc.stride, quantScale.regionWidth,
-                                 quantScale.regionHeight, quantScale.shift, quantScale.maxLevel, level );
+  TCoeff absSum = PSY_TIMED( Q_NEAREST, xQuantNearest( pSrc.buf, quantScale.scaleOfPos, quantScale.scale, pSrc.stride, quantScale.regionWidth,
+                                 quantScale.regionHeight, quantScale.shift, quantScale.maxLevel, level ) );
   // LFNST with 8 coefficients: the second half of the 4 x 4 region's scan holds none
   for( int scanPos = quantScale.numScanPos; scanPos < quantScale.regionWidth * quantScale.regionHeight; scanPos++ )
   {
@@ -545,7 +546,7 @@ void QuantRDOQ::xTg2QuantByDistortion( TransformUnit& tu, const ComponentID comp
     levels.memset( 0 );
   }
   uiAbsSum           = xTg2NearestLevels( quantScale, cctx, pSrc, levels.buf );
-  tu.lastPos[compID] = uiAbsSum ? xLastLevelScanPos( levels.buf, levels.stride, cctx.scan(), regionSize, cctx.log2CGWidth(), cctx.log2CGHeight() ) : -1;
+  tu.lastPos[compID] = uiAbsSum ? PSY_TIMED( LAST_SCAN, xLastLevelScanPos( levels.buf, levels.stride, cctx.scan(), regionSize, cctx.log2CGWidth(), cctx.log2CGHeight() ) ) : -1;
 }
 
 // The fork's test for light RDOQ (full_loop.c 2158-2170), on the levels of nearest rounding as there: the DC level
@@ -560,7 +561,7 @@ bool QuantRDOQ::xTg2IsNearFlatChroma( const TransformUnit& tu, const ComponentID
 
   TCoeffSig levels[MAX_TB_SIZEY * TG2_MAX_CODED_SIDE];   // the region's rows at the block's stride
   xTg2NearestLevels( quantScale, cctx, pSrc, levels );
-  const int numToLast = xLastLevelScanPos( levels, rect.width, cctx.scan(), regionSize, cctx.log2CGWidth(), cctx.log2CGHeight() ) + 1;   // AV1's eob
+  const int numToLast = PSY_TIMED( LAST_SCAN, xLastLevelScanPos( levels, rect.width, cctx.scan(), regionSize, cctx.log2CGWidth(), cctx.log2CGHeight() ) ) + 1;   // AV1's eob
   const int dcLevel   = abs( levels[0] );
   return numToLast > 0 && ( ( dcLevel <= 1 && numToLast <= numCoeffs / 16 ) || ( dcLevel <= 4 && numToLast <= 1 ) );
 }
@@ -618,10 +619,10 @@ void QuantRDOQ::xTg2NormalizeNoise( TransformUnit& tu, const ComponentID compID,
       numScanPos = lastGroupStart + 16;
     }
     TCoeffSig raisable[MAX_TB_SIZEY * TG2_MAX_CODED_SIDE];   // the region's rows at the block's stride
-    xRaisableLevels( pSrc.buf, quantScale.scaleOfPos, quantScale.scale, levels.buf, rect.width, maskWidth, maskHeight,
-                     quantScale.shift, threshold16, raisable );
+    PSY_TIMED( RAISABLE, xRaisableLevels( pSrc.buf, quantScale.scaleOfPos, quantScale.scale, levels.buf, rect.width, maskWidth, maskHeight,
+                     quantScale.shift, threshold16, raisable ) );
     raisable[0] = 0;   // not the DC
-    bestScanPos = xLastLevelScanPos( raisable, rect.width, cctx.scan(), numScanPos, log2CGWidth, log2CGHeight );
+    bestScanPos = PSY_TIMED( LAST_SCAN, xLastLevelScanPos( raisable, rect.width, cctx.scan(), numScanPos, log2CGWidth, log2CGHeight ) );
   }
   else if( numToLast == 1 )
   {

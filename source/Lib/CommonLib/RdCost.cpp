@@ -48,6 +48,7 @@ POSSIBILITY OF SUCH DAMAGE.
 #define DONT_UNDEF_SIZE_AWARE_PER_EL_OP
 
 #include "RdCost.h"
+#include "PsyTimers.h"
 #include "Rom.h"
 #include "Picture.h"
 #include "UnitPartitioner.h"
@@ -743,6 +744,7 @@ static int tg2Energy4x4( const Pel* a, ptrdiff_t aStride, const Pel* b, ptrdiff_
 // where MCTF made one). 8x8 tiles crossing the right or bottom edge are never looked up: their entries stay 0.
 void RdCost::buildTg2OrgEnergies( Picture& pic ) const
 {
+  vvenc::psytimers::Scope buildScope( vvenc::psytimers::TG2_BUILD );
   const bool filtered = pic.getFilteredOrigBuffer().valid();
   for( int c = 0; c < getNumberValidComponents( pic.chromaFormat ); c++ )
   {
@@ -786,16 +788,16 @@ int64_t RdCost::getTg2EnergyGap( const Picture& pic, const CompArea& block, cons
     CHECKD( !std::equal( org.buf, org.buf + width, ( pic.getFiltOrigBuf().valid() ? pic.getFiltOrigBuf( block ) : pic.getOrigBuf( block ) ).buf ),
             "the tables were built from another source than the block's" );
     const int32_t*  first = &table[size_t( block.y >> 2 ) * gridW + ( block.x >> 2 )];
-    return m_tg2EnergyGap( first, tile / 4 * gridW, tile / 4, rec.buf, rec.stride, resi.buf, resi.stride, width, height ) << 2;
+    return PSY_TIMED( ENERGY_GAP, m_tg2EnergyGap( first, tile / 4 * gridW, tile / 4, rec.buf, rec.stride, resi.buf, resi.stride, width, height ) ) << 2;
   }
   // off the tables' grid (chroma blocks on the 2-sample grid) or no tables: the source's energies of this block's tiles
   int32_t   energies[( MAX_CU_SIZE / 8 ) * ( MAX_CU_SIZE / 8 )];   // 8x8 tiles fill a whole block, 4x4 tiles one row or column
   const int tilesWide = width / tile;
   for( int y = 0; y + tile <= height; y += tile )
   {
-    m_tg2TileEnergies( org.bufAt( 0, y ), org.stride, tile, tile, tilesWide, energies + y / tile * tilesWide );
+    PSY_TIMED( FALLBACK_TILES, m_tg2TileEnergies( org.bufAt( 0, y ), org.stride, tile, tile, tilesWide, energies + y / tile * tilesWide ) );
   }
-  return m_tg2EnergyGap( energies, tilesWide, 1, rec.buf, rec.stride, resi.buf, resi.stride, width, height ) << 2;
+  return PSY_TIMED( FALLBACK_GAP, m_tg2EnergyGap( energies, tilesWide, 1, rec.buf, rec.stride, resi.buf, resi.stride, width, height ) ) << 2;
 }
 
 // the C version of m_tg2EnergyGap

@@ -45,6 +45,7 @@ POSSIBILITY OF SUCH DAMAGE.
     \brief    Coding Unit (CU) encoder class
 */
 
+#include "CommonLib/PsyTimers.h"
 #include "EncCu.h"
 #include "EncLib.h"
 #include "Analyze.h"
@@ -300,6 +301,7 @@ void EncCu::initSlice( const Slice* slice )
     m_cRdCost.setPsyStrength( EncSlice::getPsyRdStrength( *m_pcEncCfg, *slice ) );
     m_cTrQuant.getQuant()->setPsyRdoqStrength( EncSlice::getPsyRdoqStrength( *m_pcEncCfg, *slice ) );
   }
+  vvenc::psytimers::nextPicture();
   m_cRdCost.setTg2Slice( m_pcEncCfg->m_tg2, slice->isIntra(), slice->TLayer );
   if( m_pcEncCfg->m_tg2.qm )
   {
