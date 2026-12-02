@@ -85,6 +85,7 @@ private:
   void    xQuantRdoqOrPlain              ( TransformUnit& tu, const ComponentID compID, const CCoeffBuf& pSrc, TCoeff &uiAbsSum, const QpParam& cQP, const Ctx& ctx );
   // tune grain v2 probes (QuantRDOQ.cpp: the fork's svt_aom_quantize_inv_quantize)
   struct Tg2QuantScale;
+  TCoeff  xTg2NearestLevels              ( const Tg2QuantScale& quantScale, const CoeffCodingContext& cctx, const CCoeffBuf& pSrc, TCoeffSig* level );
   void    xTg2QuantByDistortion          ( TransformUnit& tu, const ComponentID compID, const CCoeffBuf& pSrc, TCoeff &uiAbsSum, const QpParam& cQP );
   bool    xTg2IsNearFlatChroma           ( const TransformUnit& tu, const ComponentID compID, const CCoeffBuf& pSrc, const QpParam& cQP );
   void    xTg2NormalizeNoise             ( TransformUnit& tu, const ComponentID compID, const CCoeffBuf& pSrc, TCoeff &uiAbsSum, const QpParam& cQP );

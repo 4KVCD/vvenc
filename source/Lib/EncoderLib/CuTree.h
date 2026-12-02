@@ -103,6 +103,16 @@ typedef void ( *TplDownsampleRowFn )( const Pel* src, ptrdiff_t srcStride, Pel* 
 
 void tplDownsampleRowCore( const Pel* src, ptrdiff_t srcStride, Pel* dst, int dstWidth );
 
+// For each of numUnits units of BPU x BPU analysis blocks side by side, from the first block of the block arrays (rows
+// stride blocks apart): the sums over its blocks of the dependency, propDist + lambda x propRate, and of the coding
+// distortion distRec, each added in raster order. Indexed by TplBlkSize: BPU 4 for 8x8 blocks, 2 for 16x16.
+typedef void ( *TplUnitSumsFn )( const double* propDist, const double* propRate, const float* distRec, ptrdiff_t stride,
+                                 double lambda, int numUnits, double* dep, double* dist );
+
+template<int BPU>
+void tplUnitSumsCore( const double* propDist, const double* propRate, const float* distRec, ptrdiff_t stride,
+                      double lambda, int numUnits, double* dep, double* dist );
+
 // ====================================================================================================================
 // CU-tree adaptive quantization
 //
@@ -159,6 +169,7 @@ public:
   TplPredBlockFn     m_predBlock[NUM_TPL_BLK_SIZES];
   TplPredErrorFn     m_predError[NUM_TPL_BLK_SIZES];   // AVX2 and Neon only; elsewhere the search predicts, then measures
   TplDownsampleRowFn m_downsampleRow;
+  TplUnitSumsFn      m_unitSums[NUM_TPL_BLK_SIZES];    // per-unit sums of the tune grain and film block QPs
 
 #if defined( TARGET_SIMD_X86 ) && ENABLE_SIMD_OPT
   void initCuTree_X86();

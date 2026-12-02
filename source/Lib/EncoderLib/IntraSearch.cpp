@@ -406,7 +406,7 @@ void IntraSearch::xEstimateLumaRdModeList(int& numModesForFullRD,
         double cost = ( double ) minSadHad + ( double ) fracModeBits * sqrtLambdaForFirstPass;
         if( m_pcRdCost->useTg2AcBiasFast() )   // tune grain v2 probe: the AC-bias term in the SATD ranking
         {
-          cost += m_pcRdCost->getTg2AcBiasFastCost( piOrg, piPred, m_pcRdCost->getMotionLambda() );
+          cost += m_pcRdCost->getTg2AcBiasFastCost( *cu.cs->picture, cu.Y(), piOrg, piPred, m_pcRdCost->getMotionLambda() );
         }
         DTRACE( g_trace_ctx, D_INTRA_COST, "IntraHAD: %u, %llu, %f (%d)\n", minSadHad, fracModeBits, cost, mode );
 
@@ -463,7 +463,7 @@ void IntraSearch::xEstimateLumaRdModeList(int& numModesForFullRD,
         double cost = (double) minSadHad + (double) fracModeBits * sqrtLambdaForFirstPass;
         if( m_pcRdCost->useTg2AcBiasFast() )   // tune grain v2 probe: the AC-bias term in the SATD ranking
         {
-          cost += m_pcRdCost->getTg2AcBiasFastCost( piOrg, piPred, m_pcRdCost->getMotionLambda() );
+          cost += m_pcRdCost->getTg2AcBiasFastCost( *cu.cs->picture, cu.Y(), piOrg, piPred, m_pcRdCost->getMotionLambda() );
         }
 //        DTRACE(g_trace_ctx, D_INTRA_COST, "IntraMRL: %u, %llu, %f (%d)\n", minSadHad, fracModeBits, cost, cu.intraDir[0]);
 
@@ -510,7 +510,7 @@ void IntraSearch::xEstimateLumaRdModeList(int& numModesForFullRD,
       double cost = double(minSadHad) + double(fracModeBits) * sqrtLambdaForFirstPass;
       if( m_pcRdCost->useTg2AcBiasFast() )   // tune grain v2 probe: the AC-bias term in the SATD ranking
       {
-        cost += m_pcRdCost->getTg2AcBiasFastCost( piOrg, piPred, m_pcRdCost->getMotionLambda() );
+        cost += m_pcRdCost->getTg2AcBiasFastCost( *cu.cs->picture, cu.Y(), piOrg, piPred, m_pcRdCost->getMotionLambda() );
       }
       mipHadCost[uiModeFull] = cost;
       DTRACE(g_trace_ctx, D_INTRA_COST, "IntraMIP: %u, %llu, %f (%d)\n", minSadHad, fracModeBits, cost, uiModeFull);
@@ -1756,11 +1756,11 @@ uint64_t IntraSearch::xTg2LumaFracBits( const TransformUnit& tu, uint64_t fracBi
     const CPelBuf          org  = cs.getOrgBuf( area );
     const CPelBuf          reco = cs.getRecoBuf( area );
     const Distortion       sse  = m_pcRdCost->getDistPart( org, reco, cs.sps->bitDepths[CH_L], COMP_Y, DF_SSE );
-    const Distortion       term = m_pcRdCost->getTg2AcBiasDist( org, reco, CPelBuf(), COMP_Y );
+    const Distortion       term = m_pcRdCost->getTg2AcBiasDist( *cs.picture, area, org, reco );
     fprintf( stderr, "TG2 dump: POC %d luma %ux%u at (%d,%d) intra, QP %d, lambda %.4f: SSE %llu, SSE with TX bias %llu, energy gap (x4) %lld, "
                      "AC-bias term %llu, distortion %llu, rate %.3f bits, cost in SSE units %.2f\n",
              cs.slice->poc, area.width, area.height, area.x, area.y, int( tu.cu->qp ), m_pcRdCost->getLambda(), ( unsigned long long ) sse,
-             ( unsigned long long ) m_pcRdCost->scaleTg2TxBias( sse, *tu.cu, area ), ( long long ) RdCost::getTg2EnergyGap( org, reco, CPelBuf() ),
+             ( unsigned long long ) m_pcRdCost->scaleTg2TxBias( sse, *tu.cu, area ), ( long long ) m_pcRdCost->getTg2EnergyGap( *cs.picture, area, org, reco, CPelBuf() ),
              ( unsigned long long ) term, ( unsigned long long ) dist, double( fracBits ) / double( 1 << SCALE_BITS ),
              double( dist ) + m_pcRdCost->getLambda() * double( fracBits ) / double( 1 << SCALE_BITS ) );
   }

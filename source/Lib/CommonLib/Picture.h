@@ -182,6 +182,11 @@ struct Picture : public UnitArea
   // the same of the 4x4 block (PSY_NUM_GROUPS_4x4 per position)
   std::vector<int32_t> psyOrgGroups4x4;
   int                  psyGridW = 0;
+  // tune grain / film AC bias: the source's AC energies of the 8x8 [.][0] and 4x4 [.][1] tiles at every 4-sample grid
+  // position of each component (tg2GridW[comp] per row), of the source the CU search reads (the filtered one where MCTF
+  // made it); built by RdCost::buildTg2OrgEnergies before the picture's CTUs are coded, empty when the AC bias is off
+  std::vector<int32_t> tg2OrgEnergy[MAX_NUM_COMP][2];
+  int                  tg2GridW[MAX_NUM_COMP] = {};
   // psy-rd: the convexity of the lost-grain term for this picture (RdCost.h: PSY_DEFICIT_CONVEXITY x its grain share)
   double               psyDeficitConvexity = 0.0;
   // psy-rd: how much of the lost-grain term this picture gets, 0 (no grain) to 1 (RdCost::buildPsyOrgEnergies); it

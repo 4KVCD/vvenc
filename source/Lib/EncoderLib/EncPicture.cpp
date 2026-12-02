@@ -178,6 +178,14 @@ void EncPicture::finalizePicture( Picture& pic )
   std::vector<int32_t>().swap( pic.psyOrgGroups );
   std::vector<int32_t>().swap( pic.psyOrgGroups4x4 );
   std::vector<uint8_t>().swap( pic.psyEdgeGate );
+  // the same for the AC bias's tables (about 1.5 MB for a 1080p picture)
+  for( auto& compTables : pic.tg2OrgEnergy )
+  {
+    for( auto& table : compTables )
+    {
+      std::vector<int32_t>().swap( table );
+    }
+  }
 
   // write picture
   DTRACE_UPDATE( g_trace_ctx, std::make_pair( "bsfinal", 1 ) );

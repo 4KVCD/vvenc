@@ -3214,7 +3214,7 @@ double EncCu::calcLumaCost4MergePrediction( const TempCtx &ctxStart, const PelUn
     const CPelBuf orgY      = cu.cs->getOrgBuf( COMP_Y );
     const double  sadLambda = lambda * double( 1 << SCALE_BITS );
     cost += m_cRdCost.getTg2TxBiasFastCost( cu, orgY, predBuf.Y(), cu.cs->sps->bitDepths[CH_L], sadLambda );
-    cost += m_cRdCost.getTg2AcBiasFastCost( orgY, predBuf.Y(), sadLambda );
+    cost += m_cRdCost.getTg2AcBiasFastCost( *cu.cs->picture, cu.Y(), orgY, predBuf.Y(), sadLambda );
   }
   if( uniPredBias != 100 )
   {

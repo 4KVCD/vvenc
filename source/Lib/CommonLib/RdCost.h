@@ -330,6 +330,14 @@ public:
   // the group sums (PSY_GROUPS_8x8) of the 8x8 block whose four 4x4 quarters have these transforms (see
   // buildPsyOrgEnergies): the same as m_psyGroupSums8x8 of the block
   void       ( *m_psyTileGroupSums8x8 )( const int32_t* topLeft, const int32_t* topRight, const int32_t* bottomLeft, const int32_t* bottomRight, int32_t sums[PSY_NUM_GROUPS] );
+  // AC bias (getTg2EnergyGap): the sum over the width x height block's 8x8 tiles (4x4 tiles where it is under 8 wide or
+  // high; both at least 4) of | AC energy of the source - AC energy of rec (+ resi) |. 10-bit samples: rec is a clipped prediction or
+  // reconstruction in [0, 1023], which the SIMD versions keep in 16 bits; resi may be null.
+  // The source's energies are given: the one of the tile in tile row ty and column tx is
+  // orgEnergies[ty * orgEnergyStride + tx * orgEnergyStep].
+  int64_t    ( *m_tg2EnergyGap )( const int32_t* orgEnergies, ptrdiff_t orgEnergyStride, int orgEnergyStep, const Pel* rec, ptrdiff_t recStride, const Pel* resi, ptrdiff_t resiStride, int width, int height );
+  // the AC energies of numTiles tile x tile blocks (tile 8 or 4) of 10-bit samples, step samples apart in a row from src
+  void       ( *m_tg2TileEnergies )( const Pel* src, ptrdiff_t stride, int tile, int step, int numTiles, int32_t* energies );
 
   // for distortion
   FpDistFunc              m_afpDistortFunc[2][DF_TOTAL_FUNCTIONS]; // [eDFunc]
@@ -433,17 +441,20 @@ public:
   Distortion    getTg2Dist          ( Distortion sse, const CodingUnit& cu, const CompArea& block, const CPelBuf& org, const CPelBuf& rec, const CPelBuf& resi = CPelBuf() ) const;
   // its two parts
   Distortion    scaleTg2TxBias      ( Distortion sse, const CodingUnit& cu, const CompArea& block ) const;
-  Distortion    getTg2AcBiasDist    ( const CPelBuf& org, const CPelBuf& rec, const CPelBuf& resi, ComponentID compID ) const { return xTg2AcBiasDist( org, rec, resi, compID, m_tg2AcBias ); }
+  Distortion    getTg2AcBiasDist    ( const Picture& pic, const CompArea& block, const CPelBuf& org, const CPelBuf& rec ) const { return xTg2AcBiasDist( pic, block, org, rec, CPelBuf(), m_tg2AcBias ); }
   // the AC-bias term of a luma prediction for a SATD candidate list whose cost is distortion + sadLambda x bits
-  double        getTg2AcBiasFastCost( const CPelBuf& org, const CPelBuf& pred, double sadLambda ) const;
+  double        getTg2AcBiasFastCost( const Picture& pic, const CompArea& block, const CPelBuf& org, const CPelBuf& pred, double sadLambda ) const;
   // what the TX-bias factor of an inter candidate adds to its cost in such a list (0 for a candidate without a factor)
   double        getTg2TxBiasFastCost( const CodingUnit& cu, const CPelBuf& org, const CPelBuf& pred, int bitDepth, double sadLambda );
   // the rate credit of a luma transform block's levels in fractional bits (never more than what keeps one unit of bits)
   uint64_t      applyTg2AcRate      ( uint64_t fracBits, const TransformUnit& tu ) const;
-  // the sum over the block's 8x8 (4x4) tiles of | AC energy of org - AC energy of rec (+ resi) |, in the fork's 10-bit units
-  static int64_t getTg2EnergyGap    ( const CPelBuf& org, const CPelBuf& rec, const CPelBuf& resi );
+  // the sum over the block's 8x8 (4x4) tiles of | AC energy of org - AC energy of rec (+ resi) |, in the fork's 10-bit
+  // units. block: org's position in the picture (the source's energies come from its table where they can)
+  int64_t       getTg2EnergyGap     ( const Picture& pic, const CompArea& block, const CPelBuf& org, const CPelBuf& rec, const CPelBuf& resi ) const;
+  // the source's AC energies of a picture for the AC bias (Picture::tg2OrgEnergy), once before its CTUs are coded
+  void          buildTg2OrgEnergies ( Picture& pic ) const;
 private:
-  Distortion    xTg2AcBiasDist      ( const CPelBuf& org, const CPelBuf& rec, const CPelBuf& resi, ComponentID compID, double acBias ) const;
+  Distortion    xTg2AcBiasDist      ( const Picture& pic, const CompArea& block, const CPelBuf& org, const CPelBuf& rec, const CPelBuf& resi, double acBias ) const;
 public:
 
   void          setDistParam        ( DistParam &rcDP, const CPelBuf& org, const Pel* piRefY , int iRefStride, int bitDepth, ComponentID compID, int subShiftMode = 0, int useHadamard = 0 );
@@ -542,6 +553,8 @@ public:
   static void       xPsyTransform4x4Tiles( const Pel* src, ptrdiff_t stride, int numTiles, int32_t* coefs );
   static void       xPsyTileGroupSums4x4 ( const int32_t* coefs, int32_t sums[PSY_NUM_GROUPS_4x4] );
   static void       xPsyTileGroupSums8x8 ( const int32_t* topLeft, const int32_t* topRight, const int32_t* bottomLeft, const int32_t* bottomRight, int32_t sums[PSY_NUM_GROUPS] );
+  static int64_t    xTg2EnergyGap     ( const int32_t* orgEnergies, ptrdiff_t orgEnergyStride, int orgEnergyStep, const Pel* rec, ptrdiff_t recStride, const Pel* resi, ptrdiff_t resiStride, int width, int height );
+  static void       xTg2TileEnergies  ( const Pel* src, ptrdiff_t stride, int tile, int step, int numTiles, int32_t* energies );
   template<int n>
   int64_t           xPsyDiffFromTables( const Picture& pic, const CompArea& area, const CPelBuf& rec, const CPelBuf& resi, int shift ) const;
   template<int n>

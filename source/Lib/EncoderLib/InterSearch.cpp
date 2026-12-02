@@ -4477,7 +4477,7 @@ Distortion InterSearch::xTg2DistOfReco( const CodingStructure &cs, const CodingU
     const CompArea& blk = tu->blocks[compID];
     if( blk.valid() )
     {
-      dist += m_pcRdCost->getTg2AcBiasDist( cs.getOrgBuf( blk ), cs.getRecoBuf( blk ), CPelBuf(), compID );
+      dist += m_pcRdCost->getTg2AcBiasDist( *cs.picture, blk, cs.getOrgBuf( blk ), cs.getRecoBuf( blk ) );
     }
   }
   return dist;

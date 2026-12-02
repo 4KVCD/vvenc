@@ -45,6 +45,7 @@ OF SUCH DAMAGE.
 
 #include "Tg2Probes.h"
 #include "Tg2QmStore.h"
+#include "Buffer.h"
 
 #include <algorithm>
 #include <cmath>
@@ -577,38 +578,61 @@ static const VarBoostCurve varBoostCurvePq      = { { 0, 0.65, 1.1, 1.6, 2.5 }, 
 // its last column and row (it measures the padded source).
 struct VarBoostUnitStats
 {
-  double sortedVariances[VAR_BOOST_SUBBLOCKS];   // of the 8x8 blocks, ascending
-  double mean;                                   // of the 64x64 block
-  double variance;                               // of the 64x64 block
+  double variances[VAR_BOOST_SUBBLOCKS];   // of the 8x8 blocks, in raster order (varBoostQIndex reorders them)
+  double mean;                             // of the 64x64 block
+  double variance;                         // of the 64x64 block
 };
+
+// the sums of an 8x8 block at ( x, y ) reaching past the picture's right or bottom edge, which repeat its last column
+// and row
+static void clampedBlockSums( const int16_t* luma, ptrdiff_t stride, int width, int height, int x, int y, int shiftTo8Bit, int& sum, int& sumSquares )
+{
+  sum = sumSquares = 0;
+  for( int dy = 0; dy < VAR_BOOST_SUBBLOCK; dy++ )
+  {
+    const int16_t* row = luma + std::min( y + dy, height - 1 ) * stride;
+    for( int dx = 0; dx < VAR_BOOST_SUBBLOCK; dx++ )
+    {
+      const int sample = row[std::min( x + dx, width - 1 )] >> shiftTo8Bit;
+      sum        += sample;
+      sumSquares += sample * sample;
+    }
+  }
+}
 
 static void measureVarBoostUnit( const int16_t* luma, ptrdiff_t stride, int width, int height, int unitX, int unitY, int bitDepth,
                                  VarBoostUnitStats& stats )
 {
-  const int    shiftTo8Bit      = bitDepth - 8;
-  const double samplesPerBlock  = VAR_BOOST_SUBBLOCK * VAR_BOOST_SUBBLOCK;
-  int64_t      unitSum = 0, unitSumSquares = 0;
+  const int    shiftTo8Bit     = bitDepth - 8;
+  const double samplesPerBlock = VAR_BOOST_SUBBLOCK * VAR_BOOST_SUBBLOCK;
+  const int    unitLeft        = unitX << TG2_BLOCK_QP_UNIT_LOG2;
+  const int    unitTop         = unitY << TG2_BLOCK_QP_UNIT_LOG2;
+  // the 8x8 blocks inside the picture: one kernel call per row of blocks
+  const int    insidePerRow    = std::min( VAR_BOOST_SUBBLOCKS_PER_ROW, std::max( 0, ( width - unitLeft ) / VAR_BOOST_SUBBLOCK ) );
+  int          sums[VAR_BOOST_SUBBLOCKS], sumSquares[VAR_BOOST_SUBBLOCKS];
+  for( int blockRow = 0; blockRow < VAR_BOOST_SUBBLOCKS_PER_ROW; blockRow++ )
+  {
+    const int y      = unitTop + VAR_BOOST_SUBBLOCK * blockRow;
+    const int first  = blockRow * VAR_BOOST_SUBBLOCKS_PER_ROW;
+    const int inside = y + VAR_BOOST_SUBBLOCK <= height ? insidePerRow : 0;
+    if( inside > 0 )
+    {
+      g_pelBufOP.blockSumsShifted8x8( luma + y * stride + unitLeft, stride, inside, shiftTo8Bit, sums + first, sumSquares + first );
+    }
+    for( int col = inside; col < VAR_BOOST_SUBBLOCKS_PER_ROW; col++ )
+    {
+      clampedBlockSums( luma, stride, width, height, unitLeft + VAR_BOOST_SUBBLOCK * col, y, shiftTo8Bit, sums[first + col], sumSquares[first + col] );
+    }
+  }
+
+  int64_t unitSum = 0, unitSumSquares = 0;
   for( int i = 0; i < VAR_BOOST_SUBBLOCKS; i++ )
   {
-    const int x = ( unitX << TG2_BLOCK_QP_UNIT_LOG2 ) + VAR_BOOST_SUBBLOCK * ( i % VAR_BOOST_SUBBLOCKS_PER_ROW );
-    const int y = ( unitY << TG2_BLOCK_QP_UNIT_LOG2 ) + VAR_BOOST_SUBBLOCK * ( i / VAR_BOOST_SUBBLOCKS_PER_ROW );
-    int64_t sum = 0, sumSquares = 0;
-    for( int dy = 0; dy < VAR_BOOST_SUBBLOCK; dy++ )
-    {
-      const int16_t* row = luma + std::min( y + dy, height - 1 ) * stride;
-      for( int dx = 0; dx < VAR_BOOST_SUBBLOCK; dx++ )
-      {
-        const int sample = row[std::min( x + dx, width - 1 )] >> shiftTo8Bit;
-        sum        += sample;
-        sumSquares += sample * sample;
-      }
-    }
-    const double mean = sum / samplesPerBlock;
-    stats.sortedVariances[i] = sumSquares / samplesPerBlock - mean * mean;
-    unitSum        += sum;
-    unitSumSquares += sumSquares;
+    const double mean = sums[i] / samplesPerBlock;
+    stats.variances[i] = sumSquares[i] / samplesPerBlock - mean * mean;
+    unitSum        += sums[i];
+    unitSumSquares += sumSquares[i];
   }
-  std::sort( stats.sortedVariances, stats.sortedVariances + VAR_BOOST_SUBBLOCKS );
   const double samplesPerUnit = samplesPerBlock * VAR_BOOST_SUBBLOCKS;
   stats.mean     = unitSum / samplesPerUnit;
   stats.variance = unitSumSquares / samplesPerUnit - stats.mean * stats.mean;
@@ -629,16 +653,26 @@ static int av1QIndexDelta( int startQuant, double targetQuant )
   return firstIndexReaching( targetQuant ) - firstIndexReaching( startQuant );
 }
 
-// the AV1 quantizer index of one 64x64 block after its boost
-static int varBoostQIndex( const VarBoostUnitStats& stats, int baseQIndex, int strength, int octile, const VarBoostCurve& curve )
+// the AV1 quantizer index of one 64x64 block after its boost; reorders stats.variances
+static int varBoostQIndex( VarBoostUnitStats& stats, int baseQIndex, int strength, int octile, const VarBoostCurve& curve )
 {
-  // the last 8x8 block of the octile and of its two neighbours, weighted 1:2:1
+  // the last 8x8 block of the octile and of its two neighbours in ascending order, weighted 1:2:1; the fork sorts all
+  // variances, selecting the three ranks gives the same values
   const int    subblocksPerOctile = VAR_BOOST_SUBBLOCKS / 8;
   const int    midIdx   = octile * subblocksPerOctile - 1;
   const int    lowIdx   = std::max( subblocksPerOctile - 1, midIdx - subblocksPerOctile );
   const int    uppIdx   = std::min( VAR_BOOST_SUBBLOCKS - 1, midIdx + subblocksPerOctile );
-  const double variance = std::max( curve.minVariance,
-                                    ( stats.sortedVariances[lowIdx] + 2 * stats.sortedVariances[midIdx] + stats.sortedVariances[uppIdx] ) / 4 );
+  double* const v       = stats.variances;
+  std::nth_element( v, v + midIdx, v + VAR_BOOST_SUBBLOCKS );
+  if( lowIdx < midIdx )
+  {
+    std::nth_element( v, v + lowIdx, v + midIdx );
+  }
+  if( uppIdx > midIdx )
+  {
+    std::nth_element( v + midIdx + 1, v + uppIdx, v + VAR_BOOST_SUBBLOCKS );
+  }
+  const double variance = std::max( curve.minVariance, ( v[lowIdx] + 2 * v[midIdx] + v[uppIdx] ) / 4 );
 
   // no boost at a variance of 256 and above, growing fast below
   double stepRatio = std::pow( 1.018, curve.strengths[strength] * ( -10 * std::log2( variance ) + 80 ) );
@@ -706,27 +740,8 @@ int tg2NoiseLevelFp16( const int16_t* plane, ptrdiff_t stride, int width, int he
   static constexpr int     EDGE_THRESHOLD    = 50;      // temporal_filtering.h 19
   static constexpr int64_t SQRT_PI_BY_2_FP16 = 82137;   // temporal_filtering.h 20
   static constexpr int     SMOOTH_THRESHOLD  = 16;      // temporal_filtering.h 21: fewer smooth samples, no estimate
-  const int  shift    = bitDepth - 8;
-  const auto to8Bit   = [shift]( int value ) { return ( value + ( ( 1 << shift ) >> 1 ) ) >> shift; };   // ROUND_POWER_OF_TWO
-  int64_t    sum = 0, num = 0;
-  for( int y = 1; y < height - 1; y++ )
-  {
-    const int16_t* above = plane + ( y - 1 ) * stride;
-    const int16_t* row   = plane + y * stride;
-    const int16_t* below = plane + ( y + 1 ) * stride;
-    for( int x = 1; x < width - 1; x++ )
-    {
-      const int gx = ( above[x - 1] - above[x + 1] ) + ( below[x - 1] - below[x + 1] ) + 2 * ( row[x - 1] - row[x + 1] );
-      const int gy = ( above[x - 1] - below[x - 1] ) + ( above[x + 1] - below[x + 1] ) + 2 * ( above[x] - below[x] );
-      if( to8Bit( std::abs( gx ) + std::abs( gy ) ) < EDGE_THRESHOLD )
-      {
-        const int laplacian = 4 * row[x] - 2 * ( row[x - 1] + row[x + 1] + above[x] + below[x] )
-                              + ( above[x - 1] + above[x + 1] + below[x - 1] + below[x + 1] );
-        sum += to8Bit( std::abs( laplacian ) );
-        num++;
-      }
-    }
-  }
+  int64_t sum = 0, num = 0;
+  g_pelBufOP.smoothLaplacianSums( plane, stride, width, height, bitDepth, EDGE_THRESHOLD, sum, num );
   return num < SMOOTH_THRESHOLD ? -65536 : int( ( sum * SQRT_PI_BY_2_FP16 ) / ( 6 * num ) );
 }
 
@@ -814,17 +829,7 @@ int tg2LumaBiasQIndex( int qIndex, int avgLuma8, int temporalId, int bias )
 // The fork averages its 1 / 16 decimated plane (pic_analysis_process.c 531-593); every sample here, under one level apart
 int tg2AvgLuma8( const int16_t* luma, ptrdiff_t stride, int width, int height, int bitDepth )
 {
-  const int shiftTo8Bit = bitDepth - 8;
-  int64_t   sum         = 0;
-  for( int y = 0; y < height; y++ )
-  {
-    const int16_t* row = luma + y * stride;
-    for( int x = 0; x < width; x++ )
-    {
-      sum += row[x] >> shiftTo8Bit;
-    }
-  }
-  return int( sum / ( int64_t( width ) * height ) );
+  return int( g_pelBufOP.sumShifted( luma, stride, width, height, bitDepth - 8 ) / ( int64_t( width ) * height ) );
 }
 
 int tg2SvtPictureQp( int sliceQp )

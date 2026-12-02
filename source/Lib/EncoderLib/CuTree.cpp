@@ -178,6 +178,30 @@ void tplDownsampleRowCore( const Pel* src, ptrdiff_t srcStride, Pel* dst, int ds
   }
 }
 
+template<int BPU>
+void tplUnitSumsCore( const double* propDist, const double* propRate, const float* distRec, ptrdiff_t stride,
+                      double lambda, int numUnits, double* dep, double* dist )
+{
+  for( int u = 0; u < numUnits; u++ )
+  {
+    double unitDep = 0.0, unitDist = 0.0;
+    for( int y = 0; y < BPU; y++ )
+    {
+      for( int x = 0; x < BPU; x++ )
+      {
+        const ptrdiff_t idx = y * stride + u * BPU + x;
+        unitDep  += propDist[idx] + lambda * propRate[idx];
+        unitDist += distRec[idx];
+      }
+    }
+    dep[u]  = unitDep;
+    dist[u] = unitDist;
+  }
+}
+
+template void tplUnitSumsCore<2>( const double*, const double*, const float*, ptrdiff_t, double, int, double*, double* );
+template void tplUnitSumsCore<4>( const double*, const double*, const float*, ptrdiff_t, double, int, double*, double* );
+
 // Whether the ( n + 1 )^2 reference samples of an n x n block at integer position ( x0, y0 ) lie inside the padded
 // reference.
 static bool insidePadded( const CPelBuf& ref, int x0, int y0, int n )
@@ -430,6 +454,7 @@ CuTree::CuTree()
   , m_predBlock    { tplPredBlockCore<8>, tplPredBlockCore<16> }
   , m_predError    { nullptr, nullptr }
   , m_downsampleRow( tplDownsampleRowCore )
+  , m_unitSums     { tplUnitSumsCore<4>, tplUnitSumsCore<2> }
   , m_encCfg       ( nullptr )
   , m_rateCtrl     ( nullptr )
   , m_threadPool   ( nullptr )
@@ -1603,9 +1628,14 @@ void CuTree::xSetTg2TplQps( const Frame& frame, Picture* pic ) const
   }
   // an analysis block covers 2 x m_blkSize samples of the picture
   const int unitSize     = 1 << TG2_BLOCK_QP_UNIT_LOG2;
-  const int blksPerUnit  = std::max( 1, unitSize / ( 2 * m_blkSize ) );
+  const int blksPerUnit  = unitSize / ( 2 * m_blkSize );
+  static_assert( ( 1 << TG2_BLOCK_QP_UNIT_LOG2 ) / ( 2 * tplBlkSide( TPL_BLK_8 ) ) == 4 &&
+                 ( 1 << TG2_BLOCK_QP_UNIT_LOG2 ) / ( 2 * tplBlkSide( TPL_BLK_16 ) ) == 2, "m_unitSums' units" );
   const int unitsPerRow  = ( m_encCfg->m_PadSourceWidth  + unitSize - 1 ) / unitSize;
   const int unitsPerCol  = ( m_encCfg->m_PadSourceHeight + unitSize - 1 ) / unitSize;
+  // the units whose blocks all lie inside the analysed area, from the left; the rest are summed below
+  const int fullUnitsPerRow = std::min( unitsPerRow, m_blkWidth / blksPerUnit );
+  std::vector<double> unitDep( unitsPerRow ), unitDist( unitsPerRow );
   picShared->m_tg2TplUnitsPerRow = unitsPerRow;
   picShared->m_tg2TplBetas.assign( size_t( unitsPerRow ) * unitsPerCol, 1.f );
   for( int unitY = 0; unitY < unitsPerCol; unitY++ )
@@ -1613,7 +1643,15 @@ void CuTree::xSetTg2TplQps( const Frame& frame, Picture* pic ) const
     // units at the right and bottom edge may lie beyond the last full analysis block
     const int by0 = std::min( unitY * blksPerUnit, m_blkHeight - 1 );
     const int by1 = std::max( by0 + 1, std::min( ( unitY + 1 ) * blksPerUnit, m_blkHeight ) );
-    for( int unitX = 0; unitX < unitsPerRow; unitX++ )
+    int unitX = 0;
+    if( by1 - by0 == blksPerUnit )
+    {
+      const size_t row = size_t( by0 ) * m_blkWidth;
+      m_unitSums[m_blkSizeIdx]( &frame.propDist[row], &frame.propRate[row], &frame.distRec[row], m_blkWidth, m_lambdaLeaf,
+                                fullUnitsPerRow, unitDep.data(), unitDist.data() );
+      unitX = fullUnitsPerRow;
+    }
+    for( ; unitX < unitsPerRow; unitX++ )
     {
       const int bx0 = std::min( unitX * blksPerUnit, m_blkWidth - 1 );
       const int bx1 = std::max( bx0 + 1, std::min( ( unitX + 1 ) * blksPerUnit, m_blkWidth ) );
@@ -1626,7 +1664,12 @@ void CuTree::xSetTg2TplQps( const Frame& frame, Picture* pic ) const
           dist += frame.distRec[by * m_blkWidth + bx];
         }
       }
-      const double alphaUnit = dep / std::max( dist, 1.0 );
+      unitDep[unitX]  = dep;
+      unitDist[unitX] = dist;
+    }
+    for( unitX = 0; unitX < unitsPerRow; unitX++ )
+    {
+      const double alphaUnit = unitDep[unitX] / std::max( unitDist[unitX], 1.0 );
       picShared->m_tg2TplBetas[size_t( unitY ) * unitsPerRow + unitX] = float( ( 1.0 + alphaUnit ) / ( 1.0 + alphaPic ) );
     }
   }

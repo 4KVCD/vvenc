@@ -218,6 +218,36 @@ public:
                                     const TCoeff entropyCodingMinimum, const TCoeff entropyCodingMaximum,
                                     const bool signHiding,
                                     const TCoeff m_thrVal );
+  // With scaling lists (on only with the tunes grain and film) every coefficient has its own scale. Dequantization of
+  // numCoeff levels in a row: the flat xDeQuant with dequantCoef[n] for the scale; the entries must fit 15 bits.
+  void    ( *xDeQuantScaled )     ( const TCoeffSig* level, const int* dequantCoef, TCoeff* coef, int numCoeff, int rightShift,
+                                    int inputMaximum, TCoeff transformMaximum );
+  // The plain quantizer on a width x height region whose coef, quantCoef, level and deltaU rows are stride apart:
+  // magnitude = ( |coef| x quantCoef + add ) >> qBits with coef's sign, clipped to +-entropyCodingMaximum; deltaU is the
+  // remainder >> ( qBits - 8 ). Returns the sum of the magnitudes.
+  TCoeff  ( *xQuantScaled )       ( const TCoeff* coef, const int* quantCoef, ptrdiff_t stride, int width, int height, int qBits,
+                                    int64_t add, TCoeff entropyCodingMaximum, TCoeffSig* level, TCoeff* deltaU );
+  // xNeedRdoq with quantCoef[n] for the scale
+  bool    ( *xNeedRdoqScaled )    ( const TCoeff* coef, const int* quantCoef, int numCoeff, int64_t add, int qBits );
+  // Rounding to the nearest level on a width x height region whose coef and level rows are stride apart (the tunes grain
+  // and film): magnitude = min( maxLevel, ( |coef| x scale + ( 1 << ( shift - 1 ) ) ) >> shift ) with coef's sign, scale
+  // being quantCoef[n] (rows stride apart) or, with quantCoef nullptr, the flat scale. Returns the sum of the
+  // magnitudes. Every magnitude before the clip must fit 31 bits.
+  TCoeff  ( *xQuantNearest )      ( const TCoeff* coef, const int* quantCoef, int scale, ptrdiff_t stride, int width, int height,
+                                    int shift, TCoeff maxLevel, TCoeffSig* level );
+  // The highest scan position below numScanPos whose level is not 0, or -1. scan: the block's grouped scan, width the
+  // block's width (the stride of level); log2SbbWidth / log2SbbHeight its sub-block size. With 4x4 sub-blocks
+  // numScanPos must be a whole number of sub-blocks: the SIMD versions test them whole. The C version is also used by
+  // the SIMD versions for other sub-block sizes.
+  int     ( *xLastLevelScanPos )  ( const TCoeffSig* level, int width, const ScanElement* scan, int numScanPos, int log2SbbWidth,
+                                    int log2SbbHeight );
+  static int lastLevelScanPosCore ( const TCoeffSig* level, int width, const ScanElement* scan, int numScanPos, int log2SbbWidth,
+                                    int log2SbbHeight );
+  // Noise normalization's test (the tune grain): mask[n] = -1 where level n is not 0 and the coefficient lies between
+  // threshold16 / 16 and ( 32 - threshold16 ) / 16 of a quantizer step above it (scaled = |coef| x scale, a step
+  // 1 << shift; scale as in xQuantNearest), else 0. On a width x height region, rows stride apart; 0 < threshold16 < 16.
+  void    ( *xRaisableLevels )    ( const TCoeff* coef, const int* quantCoef, int scale, const TCoeffSig* level, ptrdiff_t stride,
+                                    int width, int height, int shift, int threshold16, TCoeffSig* mask );
 
 protected:
   int      m_RDOQ;

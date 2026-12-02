@@ -404,6 +404,96 @@ void tplDownsampleRow_SIMD( const Pel* src, ptrdiff_t srcStride, Pel* dst, int d
   }
 }
 
+// AVX2 version of tplUnitSumsCore. One unit per lane: each lane adds its unit's blocks in the C code's order, so the
+// double sums are the same. Multiply and add stay separate instructions (no FMA), as in the C code. Four units per
+// step, then two, then the C code.
+template<int BPU>
+void tplUnitSums_SIMD( const double* propDist, const double* propRate, const float* distRec, ptrdiff_t stride,
+                       double lambda, int numUnits, double* dep, double* dist )
+{
+  static_assert( BPU == 2 || BPU == 4, "units of 2x2 or 4x4 blocks" );
+  const __m256d lambda4 = _mm256_set1_pd( lambda );
+  const __m128d lambda2 = _mm_set1_pd( lambda );
+  // the dependency of the 4 or 2 blocks at offset i
+  const auto blockDep4 = [&]( ptrdiff_t i ) { return _mm256_add_pd( _mm256_loadu_pd( propDist + i ), _mm256_mul_pd( lambda4, _mm256_loadu_pd( propRate + i ) ) ); };
+  const auto blockDep2 = [&]( ptrdiff_t i ) { return _mm_add_pd( _mm_loadu_pd( propDist + i ), _mm_mul_pd( lambda2, _mm_loadu_pd( propRate + i ) ) ); };
+  int u = 0;
+  for( ; u + 4 <= numUnits; u += 4 )
+  {
+    __m256d accDep = _mm256_setzero_pd(), accDist = _mm256_setzero_pd();
+    for( int y = 0; y < BPU; y++ )
+    {
+      const ptrdiff_t row = y * stride + u * BPU;
+      if( BPU == 4 )
+      {
+        // rows t0..t3 hold the blocks of units u..u+3: transpose so that vector x holds block x of each unit
+        const __m256d t0 = blockDep4( row ), t1 = blockDep4( row + 4 ), t2 = blockDep4( row + 8 ), t3 = blockDep4( row + 12 );
+        const __m256d a0 = _mm256_unpacklo_pd( t0, t1 ), a1 = _mm256_unpackhi_pd( t0, t1 );
+        const __m256d a2 = _mm256_unpacklo_pd( t2, t3 ), a3 = _mm256_unpackhi_pd( t2, t3 );
+        accDep = _mm256_add_pd( accDep, _mm256_permute2f128_pd( a0, a2, 0x20 ) );
+        accDep = _mm256_add_pd( accDep, _mm256_permute2f128_pd( a1, a3, 0x20 ) );
+        accDep = _mm256_add_pd( accDep, _mm256_permute2f128_pd( a0, a2, 0x31 ) );
+        accDep = _mm256_add_pd( accDep, _mm256_permute2f128_pd( a1, a3, 0x31 ) );
+        __m128 f0 = _mm_loadu_ps( distRec + row ),     f1 = _mm_loadu_ps( distRec + row + 4 );
+        __m128 f2 = _mm_loadu_ps( distRec + row + 8 ), f3 = _mm_loadu_ps( distRec + row + 12 );
+        _MM_TRANSPOSE4_PS( f0, f1, f2, f3 );
+        accDist = _mm256_add_pd( accDist, _mm256_cvtps_pd( f0 ) );
+        accDist = _mm256_add_pd( accDist, _mm256_cvtps_pd( f1 ) );
+        accDist = _mm256_add_pd( accDist, _mm256_cvtps_pd( f2 ) );
+        accDist = _mm256_add_pd( accDist, _mm256_cvtps_pd( f3 ) );
+      }
+      else
+      {
+        // t0 holds units u and u+1, t1 units u+2 and u+3: the lanes of the dependency sums are in the unit order
+        // 0 2 1 3, put right at the store
+        const __m256d t0 = blockDep4( row ), t1 = blockDep4( row + 4 );
+        accDep = _mm256_add_pd( accDep, _mm256_unpacklo_pd( t0, t1 ) );
+        accDep = _mm256_add_pd( accDep, _mm256_unpackhi_pd( t0, t1 ) );
+        const __m128 lo = _mm_loadu_ps( distRec + row ), hi = _mm_loadu_ps( distRec + row + 4 );
+        accDist = _mm256_add_pd( accDist, _mm256_cvtps_pd( _mm_shuffle_ps( lo, hi, _MM_SHUFFLE( 2, 0, 2, 0 ) ) ) );
+        accDist = _mm256_add_pd( accDist, _mm256_cvtps_pd( _mm_shuffle_ps( lo, hi, _MM_SHUFFLE( 3, 1, 3, 1 ) ) ) );
+      }
+    }
+    _mm256_storeu_pd( dep + u, BPU == 4 ? accDep : _mm256_permute4x64_pd( accDep, 0xd8 ) );
+    _mm256_storeu_pd( dist + u, accDist );
+  }
+  for( ; u + 2 <= numUnits; u += 2 )
+  {
+    __m128d accDep = _mm_setzero_pd(), accDist = _mm_setzero_pd();
+    for( int y = 0; y < BPU; y++ )
+    {
+      const ptrdiff_t row = y * stride + u * BPU;
+      if( BPU == 4 )
+      {
+        // blocks 0-1 and 2-3 of units u and u+1
+        const __m128d t0 = blockDep2( row ), t1 = blockDep2( row + 2 ), t2 = blockDep2( row + 4 ), t3 = blockDep2( row + 6 );
+        accDep = _mm_add_pd( accDep, _mm_unpacklo_pd( t0, t2 ) );
+        accDep = _mm_add_pd( accDep, _mm_unpackhi_pd( t0, t2 ) );
+        accDep = _mm_add_pd( accDep, _mm_unpacklo_pd( t1, t3 ) );
+        accDep = _mm_add_pd( accDep, _mm_unpackhi_pd( t1, t3 ) );
+        const __m128 lo = _mm_unpacklo_ps( _mm_loadu_ps( distRec + row ), _mm_loadu_ps( distRec + row + 4 ) );
+        const __m128 hi = _mm_unpackhi_ps( _mm_loadu_ps( distRec + row ), _mm_loadu_ps( distRec + row + 4 ) );
+        accDist = _mm_add_pd( accDist, _mm_cvtps_pd( lo ) );
+        accDist = _mm_add_pd( accDist, _mm_cvtps_pd( _mm_movehl_ps( lo, lo ) ) );
+        accDist = _mm_add_pd( accDist, _mm_cvtps_pd( hi ) );
+        accDist = _mm_add_pd( accDist, _mm_cvtps_pd( _mm_movehl_ps( hi, hi ) ) );
+      }
+      else
+      {
+        const __m128d t0 = blockDep2( row ), t1 = blockDep2( row + 2 );
+        accDep = _mm_add_pd( accDep, _mm_unpacklo_pd( t0, t1 ) );
+        accDep = _mm_add_pd( accDep, _mm_unpackhi_pd( t0, t1 ) );
+        const __m128 f = _mm_shuffle_ps( _mm_loadu_ps( distRec + row ), _mm_loadu_ps( distRec + row ), _MM_SHUFFLE( 3, 1, 2, 0 ) );
+        accDist = _mm_add_pd( accDist, _mm_cvtps_pd( f ) );
+        accDist = _mm_add_pd( accDist, _mm_cvtps_pd( _mm_movehl_ps( f, f ) ) );
+      }
+    }
+    _mm_storeu_pd( dep + u, accDep );
+    _mm_storeu_pd( dist + u, accDist );
+  }
+  tplUnitSumsCore<BPU>( propDist + u * BPU, propRate + u * BPU, distRec + u * BPU, stride, lambda, numUnits - u, dep + u, dist + u );
+}
+
 #endif // USE_AVX2
 
 template<X86_VEXT vext>
@@ -417,6 +507,8 @@ void CuTree::_initCuTree_X86()
   m_predError[TPL_BLK_8]  = tplPredError8x8_SIMD<vext>;
   m_predError[TPL_BLK_16] = tplPredError16x16_SIMD<vext>;
   m_downsampleRow         = tplDownsampleRow_SIMD<vext>;
+  m_unitSums[TPL_BLK_8]   = tplUnitSums_SIMD<4>;
+  m_unitSums[TPL_BLK_16]  = tplUnitSums_SIMD<2>;
 #endif
 }
 

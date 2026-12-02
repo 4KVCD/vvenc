@@ -1603,16 +1603,23 @@ bool DepQuant::xTg2IsNearFlatChroma( const TransformUnit& tu, const ComponentID 
   const int64_t      qScale         = g_quantScales[sqrt2Scale ? 1 : 0][qpRem];
   const auto         levelOf        = [&]( TCoeff coeff ) { return ( int64_t( abs( coeff ) ) * qScale + ( int64_t( 1 ) << ( stepShift - 1 ) ) ) >> stepShift; };
   const ScanElement* scan           = getScanOrder( SCAN_GROUPED_4x4, Log2( area.width ), Log2( area.height ) );
+  const uint32_t*    log2Sbb        = g_log2SbbSize[Log2( area.width )][Log2( area.height )];
   const TCoeff*      coeff          = srcCoeff.buf;
   const int          numCoeffs      = area.width * area.height;
+  // the scan covers the 32 x 32 low frequencies; its positions after them all point to the block's last coefficient
+  const int          regionWidth    = std::min<int>( area.width, JVET_C0024_ZERO_OUT_TH );
+  const int          regionHeight   = std::min<int>( area.height, JVET_C0024_ZERO_OUT_TH );
+  CHECKD( srcCoeff.stride != area.width, "coefficients in the block's raster" );
 
-  int lastScanIdx = numCoeffs - 1;
-  while( lastScanIdx >= 0 && levelOf( coeff[scan[lastScanIdx].idx] ) == 0 )
+  int numToLast = numCoeffs;   // AV1's eob
+  if( regionWidth * regionHeight == numCoeffs || levelOf( coeff[numCoeffs - 1] ) == 0 )
   {
-    lastScanIdx--;
+    // the levels clipped to 16 bits, which none of the tests below can tell from the unclipped ones
+    TCoeffSig levels[MAX_TB_SIZEY * JVET_C0024_ZERO_OUT_TH];   // the region's rows at the block's stride
+    xQuantNearest( coeff, nullptr, int( qScale ), area.width, regionWidth, regionHeight, stepShift, std::numeric_limits<TCoeffSig>::max(), levels );
+    numToLast = xLastLevelScanPos( levels, area.width, scan, regionWidth * regionHeight, log2Sbb[0], log2Sbb[1] ) + 1;
   }
-  const int     numToLast = lastScanIdx + 1;   // AV1's eob
-  const int64_t dcLevel   = levelOf( coeff[0] );
+  const int64_t dcLevel = levelOf( coeff[0] );
   return numToLast > 0 && ( ( dcLevel <= 1 && numToLast <= numCoeffs / 16 ) || ( dcLevel <= 4 && numToLast <= 1 ) );
 }
 

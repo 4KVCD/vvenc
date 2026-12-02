@@ -476,6 +476,9 @@ struct QuantRDOQ::Tg2QuantScale
   int        scale;        // without one
   int        shift;
   int        numScanPos;   // the scan positions that can hold a level (the 32 x 32 low frequencies; 8 or 16 with LFNST)
+  int        regionWidth;  // the region of those positions' whole coefficient groups (4 x 4 with LFNST)
+  int        regionHeight;
+  TCoeff     maxLevel;     // the largest level magnitude
 
   int     scaleAt( int blkPos )               const { return scaleOfPos ? scaleOfPos[blkPos] : scale; }
   int64_t scaled ( TCoeff coeff, int blkPos ) const { return int64_t( abs( coeff ) ) * scaleAt( blkPos ); }
@@ -494,10 +497,30 @@ struct QuantRDOQ::Tg2QuantScale
     scaleOfPos = useList ? quant.getQuantCoeff( getScalingListType( tu.cu->predMode, compID ), cQP.rem( false ), Log2( rect.width ), Log2( rect.height ) ) : nullptr;
     shift      = QUANT_SHIFT + cQP.per( false ) + trShift - ( sqrt2Scale ? 1 : 0 );
     const bool smallBlock = ( rect.width == 4 && rect.height == 4 ) || ( rect.width == 8 && rect.height == 8 );
-    numScanPos = lfnst ? ( smallBlock ? 8 : 16 )
-                       : std::min<int>( rect.width, TG2_MAX_CODED_SIDE ) * std::min<int>( rect.height, TG2_MAX_CODED_SIDE );
+    regionWidth  = lfnst ? 4 : std::min<int>( rect.width, TG2_MAX_CODED_SIDE );
+    regionHeight = lfnst ? 4 : std::min<int>( rect.height, TG2_MAX_CODED_SIDE );
+    numScanPos   = lfnst ? ( smallBlock ? 8 : 16 ) : regionWidth * regionHeight;
+    maxLevel     = ( 1 << sps.getMaxLog2TrDynamicRange() ) - 1;
   }
 };
+
+// The levels of nearest rounding (Tg2QuantScale::nearestLevel, clipped to maxLevel) of the scan positions below
+// numScanPos, in level (the block's raster; only the region's rows and columns are written, and its positions from
+// numScanPos on get 0). Returns the sum of the level magnitudes.
+TCoeff QuantRDOQ::xTg2NearestLevels( const Tg2QuantScale& quantScale, const CoeffCodingContext& cctx, const CCoeffBuf& pSrc, TCoeffSig* level )
+{
+  CHECKD( pSrc.stride != pSrc.width, "coefficients and levels share the block's raster" );
+  TCoeff absSum = xQuantNearest( pSrc.buf, quantScale.scaleOfPos, quantScale.scale, pSrc.stride, quantScale.regionWidth,
+                                 quantScale.regionHeight, quantScale.shift, quantScale.maxLevel, level );
+  // LFNST with 8 coefficients: the second half of the 4 x 4 region's scan holds none
+  for( int scanPos = quantScale.numScanPos; scanPos < quantScale.regionWidth * quantScale.regionHeight; scanPos++ )
+  {
+    TCoeffSig& lev = level[cctx.blockPos( scanPos )];
+    absSum -= abs( lev );
+    lev     = 0;
+  }
+  return absSum;
+}
 
 bool QuantRDOQ::xTg2QuantizesBlock( const TransformUnit& tu, const ComponentID compID ) const
 {
@@ -514,25 +537,15 @@ void QuantRDOQ::xTg2QuantByDistortion( TransformUnit& tu, const ComponentID comp
 {
   const Tg2QuantScale      quantScale( *this, tu, compID, cQP );
   const CoeffCodingContext cctx( tu, compID, false );
-  const int64_t            maxLevel = ( int64_t( 1 ) << tu.cs->sps->getMaxLog2TrDynamicRange() ) - 1;
-  CoeffSigBuf              levels   = tu.getCoeffs( compID );
+  CoeffSigBuf              levels     = tu.getCoeffs( compID );
+  const int                regionSize = quantScale.regionWidth * quantScale.regionHeight;
 
-  levels.memset( 0 );
-  uiAbsSum = 0;
-  int lastScanPos = -1;
-  for( int scanPos = 0; scanPos < quantScale.numScanPos; scanPos++ )
+  if( regionSize < levels.area() )
   {
-    const int     blkPos = cctx.blockPos( scanPos );
-    const TCoeff  coeff  = pSrc.buf[blkPos];
-    const int64_t level  = std::min( maxLevel, quantScale.nearestLevel( coeff, blkPos ) );
-    if( level != 0 )
-    {
-      levels.buf[blkPos] = TCoeffSig( coeff < 0 ? -level : level );
-      uiAbsSum          += TCoeff( level );
-      lastScanPos        = scanPos;
-    }
+    levels.memset( 0 );
   }
-  tu.lastPos[compID] = lastScanPos;
+  uiAbsSum           = xTg2NearestLevels( quantScale, cctx, pSrc, levels.buf );
+  tu.lastPos[compID] = uiAbsSum ? xLastLevelScanPos( levels.buf, levels.stride, cctx.scan(), regionSize, cctx.log2CGWidth(), cctx.log2CGHeight() ) : -1;
 }
 
 // The fork's test for light RDOQ (full_loop.c 2158-2170), on the levels of nearest rounding as there: the DC level
@@ -541,15 +554,14 @@ bool QuantRDOQ::xTg2IsNearFlatChroma( const TransformUnit& tu, const ComponentID
 {
   const Tg2QuantScale      quantScale( *this, tu, compID, cQP );
   const CoeffCodingContext cctx( tu, compID, false );
-  const CompArea&          rect      = tu.blocks[compID];
-  const int                numCoeffs = std::min<int>( rect.width, TG2_MAX_CODED_SIDE ) * std::min<int>( rect.height, TG2_MAX_CODED_SIDE );
+  const CompArea&          rect       = tu.blocks[compID];
+  const int                numCoeffs  = std::min<int>( rect.width, TG2_MAX_CODED_SIDE ) * std::min<int>( rect.height, TG2_MAX_CODED_SIDE );
+  const int                regionSize = quantScale.regionWidth * quantScale.regionHeight;
 
-  int numToLast = quantScale.numScanPos;   // AV1's eob
-  while( numToLast > 0 && quantScale.nearestLevel( pSrc.buf[cctx.blockPos( numToLast - 1 )], cctx.blockPos( numToLast - 1 ) ) == 0 )
-  {
-    numToLast--;
-  }
-  const int64_t dcLevel = quantScale.nearestLevel( pSrc.buf[0], 0 );
+  TCoeffSig levels[MAX_TB_SIZEY * TG2_MAX_CODED_SIDE];   // the region's rows at the block's stride
+  xTg2NearestLevels( quantScale, cctx, pSrc, levels );
+  const int numToLast = xLastLevelScanPos( levels, rect.width, cctx.scan(), regionSize, cctx.log2CGWidth(), cctx.log2CGHeight() ) + 1;   // AV1's eob
+  const int dcLevel   = abs( levels[0] );
   return numToLast > 0 && ( ( dcLevel <= 1 && numToLast <= numCoeffs / 16 ) || ( dcLevel <= 4 && numToLast <= 1 ) );
 }
 
@@ -584,16 +596,32 @@ void QuantRDOQ::xTg2NormalizeNoise( TransformUnit& tu, const ComponentID compID,
   int bestScanPos = -1;
   if( numToLast > 1 )
   {
-    for( int scanPos = 1; scanPos < numToLast; scanPos++ )
+    // The test on a level L rounded down: with u = scaled - ( L << shift ) > 0, the coefficient's lead over L, the raised
+    // level is gap = | step - u | away, and passes( gap ) <=> 16 ( step - gap ) >= threshold16 step (step is a power of
+    // two and threshold16 > 0, so the division's truncation changes nothing) <=> 16 u lies between threshold16 and
+    // 32 - threshold16 steps, which also implies u > 0. xRaisableLevels marks those levels; the last one in scan order
+    // beyond the DC wins. The levels of positions after numToLast are 0, so the test covers the coefficient groups up to
+    // the last level's, whose positions lie in the first ( x + y + 1 ) groups of each direction, ( x, y ) being that
+    // group's place in groups: the scan takes the groups by diagonals.
+    const int log2CGWidth  = cctx.log2CGWidth();
+    const int log2CGHeight = cctx.log2CGHeight();
+    int maskWidth  = quantScale.regionWidth;
+    int maskHeight = quantScale.regionHeight;
+    int numScanPos = numToLast;
+    if( log2CGWidth == 2 && log2CGHeight == 2 )
     {
-      const int     blkPos      = cctx.blockPos( scanPos );
-      const int64_t absLevel    = abs( levels.buf[blkPos] );
-      const bool    roundedDown = quantScale.scaled( pSrc.buf[blkPos], blkPos ) > ( absLevel << quantScale.shift );
-      if( absLevel != 0 && roundedDown && passes( gapToRaisedLevel( blkPos, absLevel ) ) )
-      {
-        bestScanPos = scanPos;
-      }
+      const int          lastGroupStart = ( numToLast - 1 ) & ~15;
+      const ScanElement& groupStart     = cctx.scan()[lastGroupStart];
+      const int          groupDiagonal  = ( groupStart.x >> 2 ) + ( groupStart.y >> 2 );
+      maskWidth  = std::min( maskWidth, ( groupDiagonal + 1 ) << 2 );
+      maskHeight = std::min( maskHeight, ( groupDiagonal + 1 ) << 2 );
+      numScanPos = lastGroupStart + 16;
     }
+    TCoeffSig raisable[MAX_TB_SIZEY * TG2_MAX_CODED_SIDE];   // the region's rows at the block's stride
+    xRaisableLevels( pSrc.buf, quantScale.scaleOfPos, quantScale.scale, levels.buf, rect.width, maskWidth, maskHeight,
+                     quantScale.shift, threshold16, raisable );
+    raisable[0] = 0;   // not the DC
+    bestScanPos = xLastLevelScanPos( raisable, rect.width, cctx.scan(), numScanPos, log2CGWidth, log2CGHeight );
   }
   else if( numToLast == 1 )
   {

@@ -346,6 +346,11 @@ void EncSlice::initPic( Picture* pic )
   {
     m_psyRdCost.buildPsyOrgEnergies( *pic, slice->sps->bitDepths[ CH_L ] );
   }
+  // tune grain / film AC bias: the source's tile energies, once per picture, before its CTUs are coded
+  if( m_pcEncCfg->m_tg2.acBias > 0.0 )
+  {
+    m_psyRdCost.buildTg2OrgEnergies( *pic );
+  }
   if( psyQpOffset )
   {
     pic->psyRateStrength = psyRateStrength( *m_pcEncCfg, *slice );

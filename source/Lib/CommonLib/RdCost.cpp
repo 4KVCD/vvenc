@@ -736,30 +736,93 @@ static int tg2Energy4x4( const Pel* a, ptrdiff_t aStride, const Pel* b, ptrdiff_
   return ( satd << 1 ) - dc;
 }
 
+// The source's energies are the same for every candidate of a block, and blocks overlap from one split to the next: a
+// 1080p picture's search evaluates about 2 million source tiles where it has 0.4 million grid positions (luma and
+// chroma, both tile sizes; fast preset). So they are computed once per picture, on the 4-sample grid
+// every coding block starts on, from the samples the CU search copies its source from (EncCu: the filtered source
+// where MCTF made one). 8x8 tiles crossing the right or bottom edge are never looked up: their entries stay 0.
+void RdCost::buildTg2OrgEnergies( Picture& pic ) const
+{
+  const bool filtered = pic.getFilteredOrigBuffer().valid();
+  for( int c = 0; c < getNumberValidComponents( pic.chromaFormat ); c++ )
+  {
+    const ComponentID compID = ComponentID( c );
+    const CPelBuf     src    = filtered ? pic.getFiltOrigBuf( compID ) : pic.getOrigBuf( compID );
+    const int         gridW  = int( src.width ) / 4, gridH = int( src.height ) / 4;
+    std::vector<int32_t>& energies8x8 = pic.tg2OrgEnergy[c][0];
+    std::vector<int32_t>& energies4x4 = pic.tg2OrgEnergy[c][1];
+    pic.tg2GridW[c] = gridW;
+    energies8x8.assign( size_t( gridW ) * gridH, 0 );
+    energies4x4.assign( size_t( gridW ) * gridH, 0 );
+    const int num8x8 = gridW > 1 ? gridW - 1 : 0;   // the grid positions with a whole 8x8 tile right of them
+    for( int y = 0; y < gridH; y++ )
+    {
+      m_tg2TileEnergies( src.bufAt( 0, 4 * y ), src.stride, 4, 4, gridW, &energies4x4[size_t( y ) * gridW] );
+      if( 4 * y + 8 <= int( src.height ) )
+      {
+        m_tg2TileEnergies( src.bufAt( 0, 4 * y ), src.stride, 8, 4, num8x8, &energies8x8[size_t( y ) * gridW] );
+      }
+    }
+  }
+}
+
 // The fork's svt_psy_distortion_hbd_c (ac_bias.c 98-124): 8x8 tiles where the block is at least 8 wide and high, 4x4 tiles
 // otherwise; the sum is x 4 at high bit depth ("scaled to approximately match equivalent 8-bit strengths"). VVenC codes
 // every source at an internal bit depth of 10 (vvencCfg.cpp 401), so the high-bit-depth rule holds for all of them.
 // Blocks under 4 wide or high (ISP slivers, 2xN chroma), which AV1 does not have, get no term.
-int64_t RdCost::getTg2EnergyGap( const CPelBuf& org, const CPelBuf& rec, const CPelBuf& resi )
+int64_t RdCost::getTg2EnergyGap( const Picture& pic, const CompArea& block, const CPelBuf& org, const CPelBuf& rec, const CPelBuf& resi ) const
 {
+  CHECKD( org.width != block.width || org.height != block.height, "the source buffer is not the block's" );
   const int width = org.width, height = org.height;
   if( width < 4 || height < 4 )
   {
     return 0;
   }
+  const int                   tile   = width >= 8 && height >= 8 ? 8 : 4;
+  const std::vector<int32_t>& table  = pic.tg2OrgEnergy[block.compID][tile == 8 ? 0 : 1];
+  if( !table.empty() && !( ( block.x | block.y ) & 3 ) )
+  {
+    const ptrdiff_t gridW = pic.tg2GridW[block.compID];
+    CHECKD( !std::equal( org.buf, org.buf + width, ( pic.getFiltOrigBuf().valid() ? pic.getFiltOrigBuf( block ) : pic.getOrigBuf( block ) ).buf ),
+            "the tables were built from another source than the block's" );
+    const int32_t*  first = &table[size_t( block.y >> 2 ) * gridW + ( block.x >> 2 )];
+    return m_tg2EnergyGap( first, tile / 4 * gridW, tile / 4, rec.buf, rec.stride, resi.buf, resi.stride, width, height ) << 2;
+  }
+  // off the tables' grid (chroma blocks on the 2-sample grid) or no tables: the source's energies of this block's tiles
+  int32_t   energies[( MAX_CU_SIZE / 8 ) * ( MAX_CU_SIZE / 8 )];   // 8x8 tiles fill a whole block, 4x4 tiles one row or column
+  const int tilesWide = width / tile;
+  for( int y = 0; y + tile <= height; y += tile )
+  {
+    m_tg2TileEnergies( org.bufAt( 0, y ), org.stride, tile, tile, tilesWide, energies + y / tile * tilesWide );
+  }
+  return m_tg2EnergyGap( energies, tilesWide, 1, rec.buf, rec.stride, resi.buf, resi.stride, width, height ) << 2;
+}
+
+// the C version of m_tg2EnergyGap
+int64_t RdCost::xTg2EnergyGap( const int32_t* orgEnergies, ptrdiff_t orgEnergyStride, int orgEnergyStep, const Pel* rec, ptrdiff_t recStride, const Pel* resi, ptrdiff_t resiStride, int width, int height )
+{
   const int  tile   = width >= 8 && height >= 8 ? 8 : 4;
   const auto energy = tile == 8 ? tg2Energy8x8 : tg2Energy4x4;
   int64_t energyGap = 0;
-  for( int y = 0; y + tile <= height; y += tile )
+  for( int y = 0; y + tile <= height; y += tile, orgEnergies += orgEnergyStride )
   {
-    for( int x = 0; x + tile <= width; x += tile )
+    for( int x = 0, i = 0; x + tile <= width; x += tile, i += orgEnergyStep )
     {
-      const int orgEnergy = energy( org.bufAt( x, y ), org.stride, nullptr, 0 );
-      const int recEnergy = energy( rec.bufAt( x, y ), rec.stride, resi.buf ? resi.bufAt( x, y ) : nullptr, resi.stride );
-      energyGap += std::abs( orgEnergy - recEnergy );
+      const int recEnergy = energy( rec + y * recStride + x, recStride, resi ? resi + y * resiStride + x : nullptr, resiStride );
+      energyGap += std::abs( orgEnergies[i] - recEnergy );
     }
   }
-  return energyGap << 2;
+  return energyGap;
+}
+
+// the C version of m_tg2TileEnergies
+void RdCost::xTg2TileEnergies( const Pel* src, ptrdiff_t stride, int tile, int step, int numTiles, int32_t* energies )
+{
+  const auto energy = tile == 8 ? tg2Energy8x8 : tg2Energy4x4;
+  for( int i = 0; i < numTiles; i++ )
+  {
+    energies[i] = energy( src + i * step, stride, nullptr, 0 );
+  }
 }
 
 // AC bias in the full-RD distortion: the fork's get_svt_psy_full_dist (ac_bias.c 130-142), llrint( energy gap x AC bias ).
@@ -778,14 +841,14 @@ int64_t RdCost::getTg2EnergyGap( const CPelBuf& org, const CPelBuf& rec, const C
 // (the fork's lambda / 2048 against VVenC's lambda), which is the SSE : rate ratio the encoders already have.
 // Chroma: VVenC weighs a chroma block's SSE by m_distortionWeight (getDistPart); the term gets the same weight, which
 // keeps term : SSE within the component.
-Distortion RdCost::xTg2AcBiasDist( const CPelBuf& org, const CPelBuf& rec, const CPelBuf& resi, ComponentID compID, double acBias ) const
+Distortion RdCost::xTg2AcBiasDist( const Picture& pic, const CompArea& block, const CPelBuf& org, const CPelBuf& rec, const CPelBuf& resi, double acBias ) const
 {
   if( acBias <= 0.0 )
   {
     return 0;
   }
-  const double term = double( std::llrint( double( getTg2EnergyGap( org, rec, resi ) ) * acBias ) );
-  return Distortion( isChroma( compID ) ? m_distortionWeight[compID] * term : term );
+  const double term = double( std::llrint( double( getTg2EnergyGap( pic, block, org, rec, resi ) ) * acBias ) );
+  return Distortion( isChroma( block.compID ) ? m_distortionWeight[block.compID] * term : term );
 }
 
 // TX bias 1, the parts that run in the fork's film-grain tune (pic_operators.c 276-351, the same on the transform-domain
@@ -860,16 +923,16 @@ Distortion RdCost::scaleTg2TxBias( Distortion sse, const CodingUnit& cu, const C
 
 Distortion RdCost::getTg2Dist( Distortion sse, const CodingUnit& cu, const CompArea& block, const CPelBuf& org, const CPelBuf& rec, const CPelBuf& resi ) const
 {
-  return scaleTg2TxBias( sse, cu, block ) + xTg2AcBiasDist( org, rec, resi, block.compID, m_tg2AcBias );
+  return scaleTg2TxBias( sse, cu, block ) + xTg2AcBiasDist( *cu.cs->picture, block, org, rec, resi, m_tg2AcBias );
 }
 
 // AC bias in the first, SATD-based stage (VVENC_TG2_ACBIAS_FAST). The fork's tune makes SVT's first stage SSE-based
 // (complex-hvs, enc_mode_config.c 9531), and that stage adds the term with its own strengths (product_coding_loop.c
 // 1053, 1254, 1420). VVenC's first stages rank by SATD + sadLambda x bits, where sadLambda is about sqrt( lambda ): a
 // term of the SSE-domain cost D + lambda x bits weighs the same against the bits there when it is x sadLambda / lambda.
-double RdCost::getTg2AcBiasFastCost( const CPelBuf& org, const CPelBuf& pred, double sadLambda ) const
+double RdCost::getTg2AcBiasFastCost( const Picture& pic, const CompArea& block, const CPelBuf& org, const CPelBuf& pred, double sadLambda ) const
 {
-  return double( xTg2AcBiasDist( org, pred, CPelBuf(), COMP_Y, m_tg2AcBiasFast ) ) * sadLambda / m_dLambda;
+  return double( xTg2AcBiasDist( pic, block, org, pred, CPelBuf(), m_tg2AcBiasFast ) ) * sadLambda / m_dLambda;
 }
 
 // TX bias in the first stage. With complex-hvs the fork's first stage measures the candidate's SSE through the same
@@ -1103,6 +1166,8 @@ void RdCost::create( bool enableOpt )
   m_psyTransform4x4Tiles = RdCost::xPsyTransform4x4Tiles;
   m_psyTileGroupSums4x4  = RdCost::xPsyTileGroupSums4x4;
   m_psyTileGroupSums8x8  = RdCost::xPsyTileGroupSums8x8;
+  m_tg2EnergyGap         = RdCost::xTg2EnergyGap;
+  m_tg2TileEnergies      = RdCost::xTg2TileEnergies;
 
   m_afpDistortFuncX5[0] = RdCost::xGetSAD8X5;
   m_afpDistortFuncX5[1] = RdCost::xGetSAD16X5;
