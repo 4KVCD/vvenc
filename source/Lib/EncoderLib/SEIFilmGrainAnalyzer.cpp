@@ -564,19 +564,22 @@ class ArSpectrum
 public:
   ArSpectrum()
   {
-    constexpr int    N  = 16;
-    constexpr double PI = 3.14159265358979323846;
-    for( int k = 0; k < AR_SPECTRUM_BINS; k++ )
+    constexpr int N = 16;
+    for( int k = 0; k < DENSITY_BINS; k++ )
     {
-      const double w = 2.0 * PI * k / AR_SPECTRUM_BINS;
+      const double w = 2.0 * FGA_PI * k / DENSITY_BINS;
       m_cos[ k ] = std::cos( w );
       m_sin[ k ] = std::sin( w );
+    }
+    for( int k = 0; k < AR_SPECTRUM_BINS; k++ )
+    {
+      const double w = 2.0 * FGA_PI * k / AR_SPECTRUM_BINS;
       for( int u = 0; u < N; u++ )
       {
         double re = 0.0, im = 0.0;
         for( int n = 0; n < N; n++ )
         {
-          const double b = std::sqrt( ( u ? 2.0 : 1.0 ) / N ) * std::cos( PI * ( 2 * n + 1 ) * u / ( 2 * N ) );
+          const double b = std::sqrt( ( u ? 2.0 : 1.0 ) / N ) * std::cos( FGA_PI * ( 2 * n + 1 ) * u / ( 2 * N ) );
           re += b * std::cos( w * n );
           im -= b * std::sin( w * n );
         }
@@ -602,13 +605,7 @@ public:
     {
       for( int kx = 0; kx < K; kx++ )
       {
-        // A(w) = sum of coefficient * e^(-i w . offset) over the filter taps
-        const int sum = ( kx + ky ) % K, diff = ( ky - kx + K ) % K, x2 = ( 2 * kx ) % K, y2 = ( 2 * ky ) % K;
-        const double re = a1 * m_cos[ kx ] + a1 * r * m_cos[ ky ] + a3 * r * ( m_cos[ sum ] + m_cos[ diff ] )
-                        + a5 * m_cos[ x2 ] + a5 * r * r * m_cos[ y2 ];
-        const double im = -( a1 * m_sin[ kx ] + a1 * r * m_sin[ ky ] + a3 * r * ( m_sin[ sum ] + m_sin[ diff ] )
-                        + a5 * m_sin[ x2 ] + a5 * r * r * m_sin[ y2 ] );
-        psd[ ky * K + kx ] = 1.0 / std::max( ( 1.0 - re ) * ( 1.0 - re ) + im * im, 1e-6 );
+        psd[ ky * K + kx ] = density( a1, a3, a5, r, 2 * kx, 2 * ky );
         psdSum            += psd[ ky * K + kx ];
       }
     }
@@ -651,8 +648,30 @@ public:
     return nonDc / total;
   }
 
+  // The shares of the grain's variance per band and direction of the lost-grain fit's 64x64 tiles, defined with that
+  // fit (FGAnalyzer::lostGrainSpectra).
+  void tileBands( double a1, double a3, double a5, double r, const float* chromaRatio,
+                  double bandPower[][ LostGrainSpectrum::DIRECTIONS ] ) const;
+
 private:
-  double m_cos[ AR_SPECTRUM_BINS ], m_sin[ AR_SPECTRUM_BINS ];
+  // The power spectrum is sampled on twice as many frequencies as compute() integrates over: bin 2 k is compute()'s bin
+  // k (the same values bit for bit), and every bin is the frequency of a coefficient of a 64-point DCT (tileBands).
+  static constexpr int DENSITY_BINS = 2 * AR_SPECTRUM_BINS;
+
+  // The filter's power spectrum 1 / |1 - A(w)|^2 at the frequency bins ( ix, iy ) of DENSITY_BINS.
+  double density( double a1, double a3, double a5, double r, int ix, int iy ) const
+  {
+    constexpr int B = DENSITY_BINS;
+    // A(w) = sum of coefficient * e^(-i w . offset) over the filter taps
+    const int sum = ( ix + iy ) % B, diff = ( iy - ix + B ) % B, x2 = ( 2 * ix ) % B, y2 = ( 2 * iy ) % B;
+    const double re = a1 * m_cos[ ix ] + a1 * r * m_cos[ iy ] + a3 * r * ( m_cos[ sum ] + m_cos[ diff ] )
+                    + a5 * m_cos[ x2 ] + a5 * r * r * m_cos[ y2 ];
+    const double im = -( a1 * m_sin[ ix ] + a1 * r * m_sin[ iy ] + a3 * r * ( m_sin[ sum ] + m_sin[ diff ] )
+                    + a5 * m_sin[ x2 ] + a5 * r * r * m_sin[ y2 ] );
+    return 1.0 / std::max( ( 1.0 - re ) * ( 1.0 - re ) + im * im, 1e-6 );
+  }
+
+  double m_cos[ DENSITY_BINS ], m_sin[ DENSITY_BINS ];
   double m_basisPower[ 16 ][ AR_SPECTRUM_BINS ];
 };
 
@@ -680,7 +699,6 @@ struct ArTaps
 // for 7 that it calls unstable and that had not grown yet after 160 rows.
 bool arFilterStable( double left, double top, double diag, double leftLeft, double topTop, double margin )
 {
-  constexpr double PI = 3.14159265358979323846;
   // the row part with z scaled by the margin: z^2 - l z - ll with both roots inside the unit circle
   const double l = left * margin, ll = leftLeft * margin * margin;
   if( std::fabs( ll ) >= 1.0 || 1.0 - l - ll <= 0.0 || 1.0 + l - ll <= 0.0 )
@@ -690,7 +708,7 @@ bool arFilterStable( double left, double top, double diag, double leftLeft, doub
   const double c2 = -topTop;
   for( int k = 0; k < AR_SPECTRUM_BINS; k++ )
   {
-    const double w    = 2.0 * PI * k / AR_SPECTRUM_BINS;
+    const double w    = 2.0 * FGA_PI * k / AR_SPECTRUM_BINS;
     const double c0re = 1.0 - left * std::cos( w ) - leftLeft * std::cos( 2.0 * w );
     const double c0im = left * std::sin( w ) + leftLeft * std::sin( 2.0 * w );
     const double c1   = -( top + 2.0 * diag * std::cos( w ) );
@@ -889,6 +907,16 @@ void fgaResidualRowCore( const Pel* cur, const Pel* prev, const Pel* next, int n
   }
 }
 
+void fgaSquarePrefixCore( const TCoeff* row, int n, int64_t* prefix )
+{
+  int64_t sum = 0;
+  for( int u = 0; u < n; u++ )
+  {
+    sum += int64_t( row[ u ] ) * row[ u ];
+    prefix[ u + 1 ] = sum;
+  }
+}
+
 // VTM's film grain analysis computes the transform as a matrix multiplication; the transform's 16-point DCT-II
 // (g_tCoeffOps, a partial butterfly or SIMD) gives the same integers.
 void fgaSquaredDct16( const Pel* src, int stride, int maxRange, double* sum )
@@ -1005,6 +1033,7 @@ void FGAnalyzer::initKernels( FgaRowKernels& k )
   k.findEqual = fgaFindEqualCore;
   k.isZeroBlock  = fgaIsZeroBlockCore;
   k.residualRow  = fgaResidualRowCore;
+  k.squarePrefix = fgaSquarePrefixCore;
 #if ENABLE_SIMD_OPT_FGA && defined( TARGET_SIMD_X86 )
   initFGAnalyzerX86( k );
 #endif
@@ -1050,6 +1079,10 @@ void FGAnalyzer::init( int width, int height, ChromaFormat chromaFormat, const i
     m_cutoffPairs[ c ] = 0;
     m_failedFits [ c ] = 0;
     resetStatistics( c );
+  }
+  if( m_improved )
+  {
+    initLostGrainShapes();
   }
 }
 
@@ -2626,15 +2659,38 @@ void FGAnalyzer::fitCutoffPair( const std::vector<double>& meanSq, bool chroma42
   }
 }
 
-static int    lostGrainGroup( int k );             // the u + v group of a coefficient, defined with the lost-grain fit
-static double lostGrainHorizontalShare( int k );   // its share in the direction "horizontal frequency higher"
+// The AR filter is fitted to the grain's 16x16 DCT spectrum by u + v groups of its coefficients (u horizontal, v vertical
+// frequency): 1-2, 3-5, 6-8, 9-12, 13-30, each in two directions.
+static constexpr int AR_FIT_GROUPS     = 5;
+static constexpr int AR_FIT_DIRECTIONS = 2;
+static constexpr int AR_FIT_GROUP_END[ AR_FIT_GROUPS ] = { 2, 5, 8, 12, 30 };
 
-// The power of a 16x16 grain spectrum ([ vertical * 16 + horizontal ], sum in total) per u + v group of the lost-grain
-// fit (1-2, 3-5, 6-8, 9-12, 13-30) and direction (0: the horizontal frequency is the higher one, 1: the vertical one;
-// the diagonal counts half in each), as shares of the total.
+// The group of DCT coefficient k = u * 16 + v.
+static int arFitGroup( int k )
+{
+  const int f = k / 16 + k % 16;
+  int g = 0;
+  while( f > AR_FIT_GROUP_END[ g ] )
+  {
+    g++;
+  }
+  return g;
+}
+
+// The share of coefficient k = u * 16 + v in direction 0 (u > v: detail that varies along x), the rest in direction 1;
+// the diagonal (u == v) counts half in each. Grain whose cut-offs are swapped has the same power per u + v group, so
+// a fit by u + v alone could pick a filter whose grain is stretched across the measured grain's direction (streaks).
+static double arFitHorizontalShare( int k )
+{
+  const int u = k / 16, v = k % 16;
+  return u > v ? 1.0 : u < v ? 0.0 : 0.5;
+}
+
+// The power of a 16x16 grain spectrum ([ vertical * 16 + horizontal ], sum in total) per group and direction of the AR
+// filter's fit, as shares of the total.
 struct ArBandPower
 {
-  double p[ FGAnalyzer::LostGrainPower::GROUPS ][ FGAnalyzer::LostGrainPower::DIRECTIONS ] = {};
+  double p[ AR_FIT_GROUPS ][ AR_FIT_DIRECTIONS ] = {};
 };
 
 static ArBandPower arBandPower( const double* spectrum, double total )
@@ -2645,10 +2701,10 @@ static ArBandPower arBandPower( const double* spectrum, double total )
   {
     for( int h = v ? 0 : 1; h < N; h++ )
     {
-      const int    k     = h * N + v;   // the lost-grain fit's index: horizontal * 16 + vertical
-      const double share = lostGrainHorizontalShare( k );
-      bands.p[ lostGrainGroup( k ) ][ 0 ] += share * spectrum[ v * N + h ] / total;
-      bands.p[ lostGrainGroup( k ) ][ 1 ] += ( 1.0 - share ) * spectrum[ v * N + h ] / total;
+      const int    k     = h * N + v;   // horizontal * 16 + vertical
+      const double share = arFitHorizontalShare( k );
+      bands.p[ arFitGroup( k ) ][ 0 ] += share * spectrum[ v * N + h ] / total;
+      bands.p[ arFitGroup( k ) ][ 1 ] += ( 1.0 - share ) * spectrum[ v * N + h ] / total;
     }
   }
   return bands;
@@ -2657,11 +2713,11 @@ static ArBandPower arBandPower( const double* spectrum, double total )
 // How well grain with the band powers model, at the best share of the measured grain's power (returned in powerScale,
 // AR_MIN_POWER_SCALE to 1: never more grain power than measured), matches the measured band powers: the sum of the
 // squared log ratios over the bands from u + v = 3, overshoot weighted (AR_OVERSHOOT_WEIGHT); the lowest band
-// (u + v = 1, 2) counts only where the model exceeds it, as in the lost-grain fit (it holds what is left of the picture
-// in the flat blocks as well as grain). The sum is convex in the logarithm of the share, so a ternary search finds it.
+// (u + v = 1, 2) counts only where the model exceeds it (it holds what is left of the picture in the flat blocks as well
+// as grain). The sum is convex in the logarithm of the share, so a ternary search finds it.
 static double arBandCost( const ArBandPower& measured, const ArBandPower& model, double& powerScale )
 {
-  constexpr int GROUPS = FGAnalyzer::LostGrainPower::GROUPS, DIRECTIONS = FGAnalyzer::LostGrainPower::DIRECTIONS;
+  constexpr int GROUPS = AR_FIT_GROUPS, DIRECTIONS = AR_FIT_DIRECTIONS;
   double logRatio[ GROUPS * DIRECTIONS ];   // log( model / measured ) of the bands that count
   bool   lowest  [ GROUPS * DIRECTIONS ];
   int    bands = 0;
@@ -2898,41 +2954,6 @@ void FGAnalyzer::fitArFilter( ComponentID compId )
   f.powerScale = powerScale;
   f.nonDcShare = arSpectrum.compute( f.a1, f.a3, f.a5, f.r, model, scratch );
   f.valid = true;
-}
-
-FGAnalyzer::ArGrain FGAnalyzer::arGrain( const std::vector<int>& modelValues, int log2ScaleFactor, int bitDepth, bool luma )
-{
-  constexpr int N = BLOCK_SIZE;
-  const double one = 1 << log2ScaleFactor;
-  const int coef[ 6 ] = { 0, modelValues[ 1 ], 0, modelValues[ 3 ], modelValues[ 4 ], modelValues[ 5 ] };
-
-  static const ArSpectrum arSpectrum;
-  double model[ N * N ];
-  std::vector<double> scratch( ArSpectrum::SCRATCH_SIZE );
-  const double nonDcShare = arSpectrum.compute( coef[ 1 ] / one, coef[ 3 ] / one, coef[ 5 ] / one, coef[ 4 ] / one, model, scratch );
-  double sum = 1.0;   // as in fitArFilter: the chroma spectrum is the one vvdec synthesizes
-  if( !luma )
-  {
-    const float* ratio = &AR_SYNTHESIS_RATIO_CHROMA[ 0 ][ 0 ];   // [ vertical * N + horizontal ]
-    sum = 0.0;
-    for( int i = 0; i < N * N; i++ )
-    {
-      model[ i ] *= ratio[ i ];
-      sum        += model[ i ];
-    }
-  }
-  const ArBandPower bands = arBandPower( model, sum );
-
-  ArGrain grain;
-  grain.stddevPerScale = std::ldexp( AR_PATTERN_STDDEV[ luma ? 0 : 1 ] * std::sqrt( arEnergy( coef, log2ScaleFactor ) ), -( log2ScaleFactor + 10 - bitDepth ) );
-  for( int g = 0; g < LostGrainPower::GROUPS; g++ )
-  {
-    for( int d = 0; d < LostGrainPower::DIRECTIONS; d++ )
-    {
-      grain.bandPower[ g ][ d ] = N * N * nonDcShare * bands.p[ g ][ d ];
-    }
-  }
-  return grain;
 }
 
 // Estimates horizontal and vertical cut-off frequencies per intensity interval from the accumulated squared DCT of the
@@ -3386,310 +3407,1058 @@ int FGAnalyzer::limitCutoffPairs( std::vector<CutoffPair>& pairs, int maxUnique 
 }
 
 // ====================================================================================================================
-// The film grain SEI scaled to the grain the coding lost
+// The film grain SEI fitted to the grain the coding lost, as the eye sees it
 // ====================================================================================================================
 
-// Units: fgaSquaredDct16 is orthonormal, so the AC power of a block is 256 x its sample variance at the coded bit depth.
-// The fit uses the blocks where grain shows: in every band of 8-bit block means (LOST_GRAIN_BAND_EDGES) the 30 % with the
-// least power in the five lowest AC coefficients (u + v = 1, 2), the smoothest areas. The former flat test (u + v = 1, 2
-// power at most 4x the mean of u + v >= 4) kept a noise-dominated minority (gangster_chase: 1-6k blocks per band in 178
-// pictures, against 15-87k smooth ones) that loses 2-3x more fine grain per block, so the fit put back 1.07-1.25x the fine
-// grain the smooth areas lost. Blocks darker than the first edge (digital black) or from the last one (white) are not fitted.
-static constexpr int LOST_GRAIN_BAND_EDGES[] = { 18, 33, 65, 97, 129, 161, 238 };
-static constexpr int LOST_GRAIN_NUM_BANDS    = sizeof( LOST_GRAIN_BAND_EDGES ) / sizeof( LOST_GRAIN_BAND_EDGES[ 0 ] ) - 1;
+// The lost grain is measured on 64x64 tiles, per band of periods and direction: the eye sees grain mostly as clumps of 6
+// to 25 samples, which a 16x16 block does not resolve. The coefficient (u horizontal, v vertical) of a tile's 64-point
+// DCT-II has the frequency sqrt( u^2 + v^2 ) / 128 cycles per sample. The tile's DCT is the transform's, which computes
+// the JVET_C0024_ZERO_OUT_TH lowest coefficients per direction (as TrQuant::xT); what the tile's variance holds beyond
+// them is the power of the finer ones (the transform is orthogonal), which all count in the finest band.
+static constexpr int LOST_GRAIN_TILE         = 64;
+static constexpr int LOST_GRAIN_COEFFICIENTS = JVET_C0024_ZERO_OUT_TH;
+static constexpr int LOST_GRAIN_BANDS        = LostGrainSpectrum::BANDS;
+static constexpr int LOST_GRAIN_DIRECTIONS   = LostGrainSpectrum::DIRECTIONS;
+static constexpr int LOST_GRAIN_FINEST       = LOST_GRAIN_BANDS - 1;
+// The longest period of each band, in samples. Longer periods are not measured: in a flat tile they are the picture's
+// shading.
+static constexpr double LOST_GRAIN_BAND_PERIOD[ LOST_GRAIN_BANDS ] = { 50.0, 25.0, 12.5, 6.25, 3.125 };
 
-// The band of an 8-bit block mean, -1: not fitted.
-static int lostGrainBand( int mean8 )
+// The band of every computed coefficient of a tile, band[ v ][ u ]; -1: coarser than every band (the tile's mean among
+// them). A coefficient is in band b or a finer one where its period, 2 x 64 / sqrt( u^2 + v^2 ) samples, is at most the
+// band's longest: in integers, with eight times the periods (all whole), ( u^2 + v^2 ) x ( 8 x period )^2 >= 1024^2.
+// count: per band and direction the number of computed coefficients (the diagonal u == v counts half in each).
+struct LostGrainBandMap
 {
-  if( mean8 < LOST_GRAIN_BAND_EDGES[ 0 ] || mean8 >= LOST_GRAIN_BAND_EDGES[ LOST_GRAIN_NUM_BANDS ] )
+  int8_t band [ LOST_GRAIN_COEFFICIENTS ][ LOST_GRAIN_COEFFICIENTS ];
+  double count[ LOST_GRAIN_BANDS ][ LOST_GRAIN_DIRECTIONS ];
+
+  constexpr LostGrainBandMap() : band(), count()
+  {
+    constexpr int64_t EDGE = 8 * 2 * LOST_GRAIN_TILE;
+    for( int v = 0; v < LOST_GRAIN_COEFFICIENTS; v++ )
+    {
+      for( int u = 0; u < LOST_GRAIN_COEFFICIENTS; u++ )
+      {
+        const int64_t radiusSquared = u * u + v * v;
+        int b = -1;
+        while( b + 1 < LOST_GRAIN_BANDS
+               && radiusSquared * int64_t( 8 * LOST_GRAIN_BAND_PERIOD[ b + 1 ] ) * int64_t( 8 * LOST_GRAIN_BAND_PERIOD[ b + 1 ] ) >= EDGE * EDGE )
+        {
+          b++;
+        }
+        band[ v ][ u ] = int8_t( b );
+        if( b >= 0 )
+        {
+          count[ b ][ 0 ] += u > v ? 1.0 : u == v ? 0.5 : 0.0;
+          count[ b ][ 1 ] += u < v ? 1.0 : u == v ? 0.5 : 0.0;
+        }
+      }
+    }
+  }
+};
+static constexpr LostGrainBandMap LOST_GRAIN_BAND_MAP;
+
+// The bands as runs per row: along a row the radius, and so the band, only grows with u, so each band is one run. In
+// row v of the computed coefficients, band b holds u from first[ v ][ b ] to first[ v ][ b + 1 ] - 1
+// (first[ v ][ LOST_GRAIN_BANDS ] = LOST_GRAIN_COEFFICIENTS); the u before first[ v ][ 0 ] are coarser than every band.
+struct LostGrainBandRuns
+{
+  uint8_t first[ LOST_GRAIN_COEFFICIENTS ][ LOST_GRAIN_BANDS + 1 ];
+
+  constexpr LostGrainBandRuns() : first()
+  {
+    for( int v = 0; v < LOST_GRAIN_COEFFICIENTS; v++ )
+    {
+      int u = 0;
+      for( int b = 0; b < LOST_GRAIN_BANDS; b++ )
+      {
+        while( u < LOST_GRAIN_COEFFICIENTS && LOST_GRAIN_BAND_MAP.band[ v ][ u ] < b )
+        {
+          u++;
+        }
+        first[ v ][ b ] = uint8_t( u );
+      }
+      first[ v ][ LOST_GRAIN_BANDS ] = uint8_t( LOST_GRAIN_COEFFICIENTS );
+    }
+  }
+};
+static constexpr LostGrainBandRuns LOST_GRAIN_BAND_RUNS;
+
+// The band of any coefficient (u, v) of a tile: those beyond the computed ones are in the finest band.
+static int lostGrainBandOf( int u, int v )
+{
+  return u >= LOST_GRAIN_COEFFICIENTS || v >= LOST_GRAIN_COEFFICIENTS ? LOST_GRAIN_FINEST : LOST_GRAIN_BAND_MAP.band[ v ][ u ];
+}
+
+// The share of the coefficient (u, v) in direction 0 (u > v: grain that varies along x). The fit tells the two
+// directions apart: grain whose cut-offs (h, w) are swapped has the same power per band, so a fit by the bands alone can
+// synthesize grain stretched across the lost grain's direction (streaks). The diagonal counts half in each direction,
+// and so do the coefficients beyond the computed ones, whose power is measured as one sum.
+static double lostGrainHorizontalShare( int u, int v )
+{
+  return u >= LOST_GRAIN_COEFFICIENTS || v >= LOST_GRAIN_COEFFICIENTS || u == v ? 0.5 : u > v ? 1.0 : 0.0;
+}
+
+// The power per sample of a 64x64 tile in each band of periods and direction of LostGrainSpectrum, from the
+// transform's integer 64-point DCT-II (its 32 lowest frequencies per direction; the finer ones are the rest of the
+// tile's variance). The bands add up to the tile's variance less the periods longer than 50 samples. Returns whether the
+// tile varies at all (a tile that does not has nothing in its bands but what is left of the rounding floor).
+static bool lostGrainTilePower( const FgaRowKernels& k, const Pel* tile, ptrdiff_t stride, int bitDepth,
+                                double power[ LOST_GRAIN_BANDS ][ LOST_GRAIN_DIRECTIONS ] )
+{
+  constexpr int T = LOST_GRAIN_TILE, K = LOST_GRAIN_COEFFICIENTS;
+  // The transform's two stages: the first shifts by bitDepth - 3 as in the transform, which keeps its output within the
+  // 16 bits the second stage's SIMD reads (a difference of two samples is no larger than a residual); the second by
+  // 18 - bitDepth instead of the transform's 12. The 64-point matrix is 2^9 times the orthonormal one, so the
+  // coefficients come out at 8 times the orthonormal ones: a coefficient c holds c^2 / 2^18 of the tile's power per
+  // sample. coef, coef[ v * T + u ] at the end, is also the first stage's input where that cannot read the samples.
+  constexpr int SIZE_INDEX = 5;   // the transforms' index of 64 points, log2( 64 ) - 1
+  TCoeff coef[ T * T ], tmp[ T * T ];
+  const int firstShift = bitDepth - 3, secondShift = 18 - bitDepth;
+#if ENABLE_SIMD_TRAFO
+  const auto readSamples = g_tCoeffOps.fastFwdPel[ DCT2 ][ SIZE_INDEX ];
+  if( readSamples )
+  {
+    readSamples( tile, stride, tmp, firstShift, T, T - K );
+  }
+  else
+#endif
+  {
+    for( int y = 0; y < T; y++ )
+    {
+      for( int x = 0; x < T; x++ )
+      {
+        coef[ y * T + x ] = tile[ y * stride + x ];
+      }
+    }
+    fastForwardDCT2_B64( coef, tmp, firstShift, T, 0, T - K );
+  }
+  fastForwardDCT2_B64( tmp, coef, secondShift, T, T - K, T - K );
+
+  // the squared coefficients per band, u > v / u < v / u == v, and of all computed ones but the tile's mean, in integers:
+  // each run of a row (LOST_GRAIN_BAND_RUNS), split at the diagonal, is a difference of the row's running sums of squares
+  // (prefix[ u ]: the squares of the first u coefficients). The mean, coefficient (0, 0), is in row 0's run coarser than
+  // every band; computed takes the rows' totals, so it starts without the mean.
+  int64_t bandSquares[ LOST_GRAIN_BANDS ][ 3 ] = {};
+  int64_t computed = -int64_t( coef[ 0 ] ) * coef[ 0 ];
+  int64_t prefix[ K + 1 ];
+  prefix[ 0 ] = 0;
+  for( int v = 0; v < K; v++ )
+  {
+    k.squarePrefix( coef + v * T, K, prefix );
+    computed += prefix[ K ];
+    const uint8_t* first = LOST_GRAIN_BAND_RUNS.first[ v ];
+    for( int b = 0; b < LOST_GRAIN_BANDS; b++ )
+    {
+      const int from = first[ b ], to = first[ b + 1 ];
+      if( v < from || v >= to )   // the run lies on one side of the diagonal
+      {
+        bandSquares[ b ][ v < from ? 0 : 1 ] += prefix[ to ] - prefix[ from ];
+      }
+      else
+      {
+        bandSquares[ b ][ 1 ] += prefix[ v ] - prefix[ from ];
+        bandSquares[ b ][ 2 ] += prefix[ v + 1 ] - prefix[ v ];
+        bandSquares[ b ][ 0 ] += prefix[ to ] - prefix[ v + 1 ];
+      }
+    }
+  }
+  // The rounding of the two stages adds about ( 1 + 4^(bitDepth - 9) ) / 12 to every computed squared coefficient (the
+  // second stage scales the first stage's rounding by 2^(bitDepth - 9)): it is taken off the bands. The tile's energy
+  // around its mean, T^2 sumSquares - sum^2 over T^2, has none; in squared coefficients (x 2^18 / T^2) it is acEnergy.
+  const double roundingFloor = ( 1.0 + std::ldexp( 1.0, 2 * ( bitDepth - 9 ) ) ) / 12.0;
+  constexpr double PER_SAMPLE = 1.0 / ( 1 << 18 );
+  int64_t sum, sumSquares;
+  g_pelBufOP.sumAndSumSquares( tile, stride, T, T, sum, sumSquares );
+  const int64_t tileEnergy = T * T * sumSquares - sum * sum;
+  const double  acEnergy   = double( tileEnergy ) / 64.0;
+  for( int b = 0; b < LOST_GRAIN_BANDS; b++ )
+  {
+    for( int d = 0; d < LOST_GRAIN_DIRECTIONS; d++ )
+    {
+      const double squares = double( bandSquares[ b ][ d ] ) + 0.5 * double( bandSquares[ b ][ 2 ] );
+      power[ b ][ d ] = std::max( 0.0, ( squares - roundingFloor * LOST_GRAIN_BAND_MAP.count[ b ][ d ] ) * PER_SAMPLE );
+    }
+  }
+  const double finer = std::max( 0.0, ( acEnergy - double( computed ) + ( K * K - 1 ) * roundingFloor ) * PER_SAMPLE );
+  power[ LOST_GRAIN_FINEST ][ 0 ] += 0.5 * finer;
+  power[ LOST_GRAIN_FINEST ][ 1 ] += 0.5 * finer;
+  return tileEnergy > 0;
+}
+
+// The fit uses the tiles where grain shows: in every level of 8-bit tile means the smoothest of the original's tiles, as
+// far as they are flat (flatRoughnessLimit). The original decides, not the reconstruction: where the coding smoothed
+// texture away, the reconstruction is flat and the lost texture would be read as lost grain. The levels' inner edges;
+// tiles darker than black + 2 (digital black) or from white + 3 on (white) are not fitted.
+static constexpr int LOST_GRAIN_LEVEL_EDGES[] = { 33, 65, 97, 129, 161 };
+static constexpr int LOST_GRAIN_NUM_LEVELS    = sizeof( LOST_GRAIN_LEVEL_EDGES ) / sizeof( LOST_GRAIN_LEVEL_EDGES[ 0 ] ) + 1;
+// The share of a level's tiles with any roughness that are its smoothest, in percent.
+static constexpr size_t LOST_GRAIN_SMOOTHEST_PERCENT = 30;
+
+// 8-bit black and white: 16 and 235 in limited range, 0 and 255 in full range.
+static int black8( bool fullRange )
+{
+  return fullRange ? 0 : 16;
+}
+
+static int white8( bool fullRange )
+{
+  return fullRange ? 255 : 235;
+}
+
+// The level of an 8-bit tile mean, -1: not fitted.
+static int lostGrainLevel( int mean8, bool fullRange )
+{
+  if( mean8 < black8( fullRange ) + 2 || mean8 >= white8( fullRange ) + 3 )
   {
     return -1;
   }
-  int band = 0;
-  while( mean8 >= LOST_GRAIN_BAND_EDGES[ band + 1 ] )
+  int level = 0;
+  while( level + 1 < LOST_GRAIN_NUM_LEVELS && mean8 >= LOST_GRAIN_LEVEL_EDGES[ level ] )
   {
-    band++;
+    level++;
   }
-  return band;
+  return level;
 }
 
-// The power of a 16x16 block in the five lowest AC coefficients of fgaSquaredDct16, [u][v] with u + v = 1, 2 (u the
-// horizontal frequency), without computing the other 251. It equals the sum of those five outputs of fgaSquaredDct16
-// bit for bit (checked with DEBUG_EXTRA_CHECKS): a coefficient depends only on its own row of the horizontal stage, and the
-// integer sums, the rounding, the clipping and the order of the five additions are the same.
-static double lowFrequencyPower16( const Pel* src, int stride, int maxRange )
+// The mean of a tile and its roughness: the summed squared deviations of its samples from the means of their 16x16
+// blocks, times 256 (in integers). That is the grain and the texture of periods up to about 32 samples; the shading of a
+// flat area (a sky's gradient) hardly counts, so shaded flat tiles stay among the smooth ones.
+static void tileMeanAndRoughness( const Pel* src, ptrdiff_t stride, int& mean, int64_t& roughness )
 {
-  constexpr int N              = 16;
-  constexpr int NUM_HORIZONTAL = 3;   // the horizontal frequencies 0 .. 2 hold the five coefficients
-  constexpr int LOW[ 5 ][ 2 ]  = { { 0, 1 }, { 0, 2 }, { 1, 0 }, { 1, 1 }, { 2, 0 } };   // (u, v), in fgaSquaredDct16's order
-  const TMatrixCoeff* tr = g_trCoreDCT2P16[ TRANSFORM_FORWARD ][ 0 ];
-  int horizontal[ NUM_HORIZONTAL ][ N ];   // [horizontal frequency][row]
-  for( int u = 0; u < NUM_HORIZONTAL; u++ )
+  constexpr int T = LOST_GRAIN_TILE, B = 16;
+  int64_t sum = 0, squares = 0, blockSumSquares = 0;
+  for( int by = 0; by < T; by += B )
   {
-    for( int y = 0; y < N; y++ )
+    for( int bx = 0; bx < T; bx += B )
     {
-      const Pel* row = src + y * stride;
-      int acc = 0;
-      for( int k = 0; k < N; k++ )
-      {
-        acc += tr[ u * N + k ] * row[ k ];
-      }
-      horizontal[ u ][ y ] = ( acc + 128 ) >> 8;
+      int64_t blockSum, blockSquares;
+      g_pelBufOP.sumAndSumSquares( src + by * stride + bx, stride, B, B, blockSum, blockSquares );
+      sum             += blockSum;
+      squares         += blockSquares;
+      blockSumSquares += blockSum * blockSum;
     }
   }
-  double low = 0.0;
-  for( const auto& uv : LOW )
-  {
-    int acc = 0;
-    for( int k = 0; k < N; k++ )
-    {
-      acc += horizontal[ uv[ 0 ] ][ k ] * tr[ uv[ 1 ] * N + k ];
-    }
-    const int64_t c = Clip3( -maxRange, maxRange, ( acc + 128 ) >> 8 );
-    low += (double) ( c * c );
-  }
-#if DEBUG_EXTRA_CHECKS
-  double full[ N * N ] = {};
-  fgaSquaredDct16( src, stride, maxRange, full );
-  double fullLow = 0.0;
-  for( const auto& uv : LOW )
-  {
-    fullLow += full[ uv[ 0 ] * N + uv[ 1 ] ];
-  }
-  CHECK( fullLow != low, "lowFrequencyPower16 differs from fgaSquaredDct16" );
-#endif
-  return low;
+  mean      = int( ( sum + T * T / 2 ) / ( T * T ) );
+  roughness = B * B * squares - blockSumSquares;
 }
 
-void FGAnalyzer::lostGrainSpectra( const CPelBuf& org, const CPelBuf& rec, int bitDepth, std::vector<LostGrainSpectrum>& spectra ) const
-{
-  constexpr int N = 16;   // fgaSquaredDct16's block size
-  const int maxRange = ( 1 << ( bitDepth + 4 ) ) - 1;
+// Of a level's smoothest tiles only the flat ones are fitted: where a level has few flat tiles (faces, clothes,
+// foliage), its smoothest tiles are its least textured, and what the coding took from them is mostly texture, which the
+// fit would put back as grain. A tile is flat up to FLAT_ROUGHNESS_FACTOR times the roughness of the level's flat tile,
+// the one at FLAT_LEVEL_PERCENTILE of its tiles by roughness (a flat tile's roughness is its grain, alike in all of
+// them). In luma, whose levels are of brightness, which the grain follows, the reference is at most that of the rougher
+// of the nearest levels below and above with FLAT_LEVEL_MIN_TILES tiles, so that a level without flat tiles is not judged
+// by its own texture; the levels of chroma are of hue and say nothing of the grain. Tiles without any roughness (the
+// chroma of black bars) hold no grain and count for neither.
+static constexpr size_t  FLAT_LEVEL_PERCENTILE = 10;
+static constexpr size_t  FLAT_LEVEL_MIN_TILES  = 8;
+static constexpr int64_t FLAT_ROUGHNESS_FACTOR = 4;
 
-  // pass 1: every block's mean and low-frequency power, listed per band
-  struct Block
+// The roughness up to which a tile of a level is flat: flatRoughness is per level that of its flat tile and numRough the
+// number of its tiles that have any roughness; byNeighbours: the levels are of brightness.
+static int64_t flatRoughnessLimit( const int64_t flatRoughness[], const size_t numRough[], int level, bool byNeighbours )
+{
+  int64_t ofNeighbours = -1;   // none
+  for( int below = level - 1; byNeighbours && below >= 0; below-- )
+  {
+    if( numRough[ below ] >= FLAT_LEVEL_MIN_TILES )
+    {
+      ofNeighbours = flatRoughness[ below ];
+      break;
+    }
+  }
+  for( int above = level + 1; byNeighbours && above < LOST_GRAIN_NUM_LEVELS; above++ )
+  {
+    if( numRough[ above ] >= FLAT_LEVEL_MIN_TILES )
+    {
+      ofNeighbours = std::max( ofNeighbours, flatRoughness[ above ] );
+      break;
+    }
+  }
+  const int64_t reference = ofNeighbours < 0 ? flatRoughness[ level ] : std::min( flatRoughness[ level ], ofNeighbours );
+  return FLAT_ROUGHNESS_FACTOR * reference;
+}
+
+// A picture plane with fewer whole tiles than this (a 4:2:0 chroma plane of 1080p has 120) is read in half-overlapping
+// tiles, about four times as many, to find flat positions; each counts as a quarter of a tile, the area it adds.
+static constexpr int FEW_TILES = 256;
+
+// Adds share times a tile's power per band and direction (lostGrainTilePower) to sums.
+static void addTilePower( const double ofTile[][ LOST_GRAIN_DIRECTIONS ], double share, double sums[][ LOST_GRAIN_DIRECTIONS ] )
+{
+  for( int b = 0; b < LOST_GRAIN_BANDS; b++ )
+  {
+    for( int d = 0; d < LOST_GRAIN_DIRECTIONS; d++ )
+    {
+      sums[ b ][ d ] += share * ofTile[ b ][ d ];
+    }
+  }
+}
+
+// The grain of a tile is what changes from one picture to the next: where the picture's content stays, the difference
+// of two neighbouring originals holds the grain of both, and half its power is the grain of one.
+static constexpr double TEMPORAL_GRAIN_SHARE = 0.5;
+
+// Where the content moves, the difference holds that too, and a tile's difference says nothing of its grain: such a
+// tile is left out of the grain (staysStill), in all its bands. Left in, it lowers only the fine bands, where smooth
+// moving content changes little, and the fit then moves the grain it may no longer put there to longer periods. A
+// montage under a moving camera (Top Gun 1986, 4K film scan, heavy grain), periods of 50-25 / 25-12.5 / 12.5-6.25 /
+// 6.25-3.125 samples / finer, in the fit's tiles of one picture: the coding took 1.07 / 1.37 / 1.72 / 0.44 / 0.11 and
+// half the difference is 30.3 / 7.3 / 2.7 / 0.44 / 0.08, where the 397 of its 448 tiles that stand still read 0.49 /
+// 0.55 / 0.84 / 0.24 / 0.07: the 51 that move hold nearly all of it.
+// Motion and grain are told apart by the difference's spectrum. The tiles are smooth ones, so what moves in them is
+// coarse: its difference falls by about four times per band towards the short periods (above), while the power of
+// grain per band rises or stays (white grain: four times per band, by the count of coefficients). A tile stands still
+// if the longest band (50-25 samples) has at most this share of the power of the two after it. Above, the static
+// tiles have 0.35 of it and the moving ones 3.4; in three scenes of static film scans 84 to 100 % of the fit's tiles
+// stand still (their median share 0.07 to 0.18). (Measured with a floating-point DCT of the same bands.)
+static constexpr double STATIC_TILE_COARSE_SHARE = 0.6;
+
+// Whether nothing but the grain changed in a tile from another picture: ofTile is the power of their difference
+// (lostGrainTilePower).
+static bool staysStill( const double ofTile[][ LOST_GRAIN_DIRECTIONS ] )
+{
+  const double coarse = ofTile[ 0 ][ 0 ] + ofTile[ 0 ][ 1 ];
+  const double finer  = ofTile[ 1 ][ 0 ] + ofTile[ 1 ][ 1 ] + ofTile[ 2 ][ 0 ] + ofTile[ 2 ][ 1 ];
+  return coarse <= STATIC_TILE_COARSE_SHARE * finer;
+}
+
+// The grain of a picture can repeat part of the grain of the picture before (a master made by blending neighbouring
+// pictures, or denoised over time): their difference then shows less than the grain of both, and half its power reads
+// below the grain of one. The picture two before tells: where the grain of the picture before repeats in part, the
+// difference to that one still holds the grain of both. The 1986 film montage (4K film scan), in the tiles that stand
+// still against both pictures, the power of the difference to the picture two before over that to the picture before,
+// at periods of 12.5-6.25 / 6.25-3.125 samples / finer: 1.90 / 1.86 / 2.04 in one picture and 2.96 / 2.75 / 2.75 in
+// another, but 1.17 / 1.08 / 0.97 in a third; fitted to the lower readings, single pictures got 0.54 of the lost
+// grain where the fit to all the coding took gave 0.83.
+// The difference to the picture two before is not the better measure of the grain itself: content that moves slowly
+// moved twice as far in it, which shows at the long periods even in the tiles that stand still (The Beekeeper, grain
+// that does not repeat: 1.97 / 1.60 / 1.26 at 50-25 / 25-12.5 / 12.5-6.25 samples, 1.11 / 1.02 at 6.25-3.125 samples
+// and finer). So it only tells how much of the grain the nearer difference shows, at the short periods, where slow
+// motion adds little (the bands from REPEAT_FIRST_BAND on), and all bands of the nearer difference are raised by that:
+// a repeated picture repeats the grain of every period alike (above).
+// Per tile, and the picture's value is the median of its tiles: grain repeats in all of them, while fine detail that
+// moves is in some. A picture needs REPEAT_MIN_TILES tiles' area standing still against both pictures to tell.
+// Up to REPEAT_ALLOWANCE times is what pictures without repeated grain read (The Beekeeper, picture by picture: 0.85
+// to 1.2 at 6.25-3.125 samples) and is not corrected, and only what is above it is: the grain is then read low by up to
+// that much, never high. Above REPEAT_MOST times the picture is all but a copy of the one before, and what little
+// differs is not its grain: such a picture says nothing of the grain.
+static constexpr int    REPEAT_FIRST_BAND = 3;   // periods of 6.25-3.125 samples, and finer
+static constexpr int    REPEAT_MIN_TILES  = 12;
+static constexpr double REPEAT_ALLOWANCE  = 1.2;
+static constexpr double REPEAT_MOST       = 4.0;
+
+// A tile's power (lostGrainTilePower) in the bands that tell repeated grain.
+static double repeatTellingPower( const double ofTile[][ LOST_GRAIN_DIRECTIONS ] )
+{
+  double power = 0.0;
+  for( int b = REPEAT_FIRST_BAND; b < LOST_GRAIN_BANDS; b++ )
+  {
+    power += ofTile[ b ][ 0 ] + ofTile[ b ][ 1 ];
+  }
+  return power;
+}
+
+// By how much the grain of a picture's tiles is above what their difference to the picture before shows, since part of
+// it repeats; 0: nothing of it shows. overBefore: per tile that stands still against both pictures, the power of its
+// difference to the picture two before over that to the picture before, in the bands that tell (reordered here); each
+// tile counts quartersPerTile quarters of a tile (overlapping tiles 1).
+static double repeatedGrainFactor( std::vector<double>& overBefore, int quartersPerTile )
+{
+  if( (int) overBefore.size() * quartersPerTile < 4 * REPEAT_MIN_TILES )
+  {
+    return 1.0;
+  }
+  const auto median = overBefore.begin() + overBefore.size() / 2;
+  std::nth_element( overBefore.begin(), median, overBefore.end() );
+  if( *median > REPEAT_MOST )
+  {
+    return 0.0;
+  }
+  return std::max( 1.0, *median / REPEAT_ALLOWANCE );
+}
+
+void FGAnalyzer::lostGrainSpectra( const CPelBuf& org, const CPelBuf& rec, const CPelBuf& prevOrg, const CPelBuf& prevOrg2,
+                                   int bitDepth, bool luma, bool fullRange, std::vector<LostGrainSpectrum>& spectra ) const
+{
+  constexpr int T = LOST_GRAIN_TILE;
+  spectra.clear();
+
+  // pass 1: every tile's mean and roughness, listed per level
+  struct Tile
   {
     int x, y, mean8;
   };
-  std::vector<Block> blocks;
-  std::vector<std::pair<double, size_t>> bandBlocks[ LOST_GRAIN_NUM_BANDS ];   // (low-frequency power, index in blocks)
-  for( int y = 0; y + N <= (int) org.height; y += N )
+  const bool overlap  = int( org.width / T ) * int( org.height / T ) < FEW_TILES;
+  const int  step     = overlap ? T / 2 : T;
+  const int  quarters = overlap ? 1 : 4;
+  std::vector<Tile> tiles;
+  std::vector<std::pair<int64_t, size_t>> levelTiles[ LOST_GRAIN_NUM_LEVELS ];   // (roughness, index in tiles)
+  for( int y = 0; y + T <= (int) org.height; y += step )
   {
-    for( int x = 0; x + N <= (int) org.width; x += N )
+    for( int x = 0; x + T <= (int) org.width; x += step )
     {
-      const Pel* o = org.bufAt( x, y );
-      int64_t sum = 0, sumSq = 0;
-      g_pelBufOP.sumAndSumSquares( o, org.stride, N, N, sum, sumSq );
-      const int mean8 = std::min( 255, (int) ( ( sum + N * N / 2 ) / ( N * N ) ) >> ( bitDepth - BIT_DEPTH_8 ) );
-      const int band  = lostGrainBand( mean8 );
-      if( band < 0 )
+      int     mean;
+      int64_t roughness;
+      tileMeanAndRoughness( org.bufAt( x, y ), org.stride, mean, roughness );
+      const int mean8 = std::min( 255, mean >> ( bitDepth - BIT_DEPTH_8 ) );
+      const int level = lostGrainLevel( mean8, fullRange );
+      if( level < 0 )
       {
         continue;
       }
-      const double low = lowFrequencyPower16( o, org.stride, maxRange );
-      bandBlocks[ band ].push_back( { low, blocks.size() } );
-      blocks.push_back( { x, y, mean8 } );
+      levelTiles[ level ].push_back( { roughness, tiles.size() } );
+      tiles.push_back( { x, y, mean8 } );
     }
   }
 
-  // the smoothest 30 % of every band (the index breaks ties, so the choice does not depend on the sort)
-  std::vector<uint8_t> selected( blocks.size(), 0 );
-  for( auto& candidates : bandBlocks )
+  // per level its tiles by roughness (the index breaks ties, so the choice does not depend on the sort), those without
+  // any first, and the flat tile among the others
+  size_t  numBlank[ LOST_GRAIN_NUM_LEVELS ], numRough[ LOST_GRAIN_NUM_LEVELS ];
+  int64_t flatRoughness[ LOST_GRAIN_NUM_LEVELS ];
+  for( int level = 0; level < LOST_GRAIN_NUM_LEVELS; level++ )
   {
-    const size_t keep = candidates.size() * 3 / 10;
-    std::nth_element( candidates.begin(), candidates.begin() + keep, candidates.end() );
-    for( size_t k = 0; k < keep; k++ )
+    auto& candidates = levelTiles[ level ];
+    std::sort( candidates.begin(), candidates.end() );
+    const auto hasRoughness = []( const std::pair<int64_t, size_t>& c ) { return c.first > 0; };
+    numBlank     [ level ] = size_t( std::find_if( candidates.begin(), candidates.end(), hasRoughness ) - candidates.begin() );
+    numRough     [ level ] = candidates.size() - numBlank[ level ];
+    flatRoughness[ level ] = numRough[ level ] > 0 ? candidates[ numBlank[ level ] + numRough[ level ] * FLAT_LEVEL_PERCENTILE / 100 ].first : 0;
+  }
+  // the smoothest of them that are flat
+  std::vector<char> selected( tiles.size(), 0 );
+  for( int level = 0; level < LOST_GRAIN_NUM_LEVELS; level++ )
+  {
+    const int64_t limit = flatRoughnessLimit( flatRoughness, numRough, level, luma );
+    const size_t  end   = numBlank[ level ] + numRough[ level ] * LOST_GRAIN_SMOOTHEST_PERCENT / 100;
+    for( size_t k = numBlank[ level ]; k < end; k++ )
     {
-      selected[ candidates[ k ].second ] = 1;
+      if( levelTiles[ level ][ k ].first <= limit )
+      {
+        selected[ levelTiles[ level ][ k ].second ] = 1;
+      }
     }
   }
 
-  // pass 2: the spectra of the selected blocks of the original and the reconstruction per 8-bit block mean, summed in
-  // picture order
-  int slot[ 256 ];        // per 8-bit block mean: its entry in spectra, -1: none yet
+  // pass 2: what the coding took from the selected tiles and the grain of those that stand still, per 8-bit tile mean
+  int slot[ 256 ];   // per 8-bit tile mean: its entry in spectra, -1: none yet
   std::fill_n( slot, 256, -1 );
-  spectra.clear();
-  for( size_t i = 0; i < blocks.size(); i++ )
+  std::vector<double> overBefore;   // see repeatedGrainFactor
+  Pel diff[ T * T ];
+  for( size_t i = 0; i < tiles.size(); i++ )
   {
     if( !selected[ i ] )
     {
       continue;
     }
-    const Block& b = blocks[ i ];
-    double so[ N * N ] = {}, sr[ N * N ] = {};
-    fgaSquaredDct16( org.bufAt( b.x, b.y ), org.stride, maxRange, so );
-    fgaSquaredDct16( rec.bufAt( b.x, b.y ), rec.stride, maxRange, sr );
-    if( slot[ b.mean8 ] < 0 )
+    const Tile& t = tiles[ i ];
+    g_pelBufOP.sub8( org.bufAt( t.x, t.y ), org.stride, rec.bufAt( t.x, t.y ), rec.stride, diff, T, T, T );
+    double ofTile[ LOST_GRAIN_BANDS ][ LOST_GRAIN_DIRECTIONS ];
+    lostGrainTilePower( m_kernels, diff, T, bitDepth, ofTile );
+    if( slot[ t.mean8 ] < 0 )
     {
-      slot[ b.mean8 ] = (int) spectra.size();
+      slot[ t.mean8 ] = (int) spectra.size();
       spectra.emplace_back();
-      spectra.back().mean8 = b.mean8;
+      spectra.back().mean8 = t.mean8;
     }
-    LostGrainSpectrum& s = spectra[ slot[ b.mean8 ] ];
-    for( int k = 1; k < N * N; k++ )
+    LostGrainSpectrum& s = spectra[ slot[ t.mean8 ] ];
+    addTilePower( ofTile, 0.25 * quarters, s.lost );
+    s.quarterTiles += quarters;
+    // The tile's grain, from the picture before, where it shows: not without one, not where the tile only repeats it
+    // (a repeated picture, a still: no grain shows in a difference of zero, whatever the tile holds), and not where the
+    // content moved.
+    if( !prevOrg.buf )
     {
-      s.orig[ k ] += so[ k ];
-      s.reco[ k ] += sr[ k ];
+      continue;
     }
-    s.blocks++;
+    g_pelBufOP.sub8( org.bufAt( t.x, t.y ), org.stride, prevOrg.bufAt( t.x, t.y ), prevOrg.stride, diff, T, T, T );
+    if( !lostGrainTilePower( m_kernels, diff, T, bitDepth, ofTile ) || !staysStill( ofTile ) )
+    {
+      continue;
+    }
+    addTilePower( ofTile, 0.25 * quarters * TEMPORAL_GRAIN_SHARE, s.temporal );
+    s.temporalQuarterTiles += quarters;
+    // how much of its grain that difference shows, from the picture two before, where the tile stands still against
+    // that one too
+    const double before = repeatTellingPower( ofTile );
+    if( !prevOrg2.buf || before <= 0.0 )
+    {
+      continue;
+    }
+    g_pelBufOP.sub8( org.bufAt( t.x, t.y ), org.stride, prevOrg2.bufAt( t.x, t.y ), prevOrg2.stride, diff, T, T, T );
+    if( lostGrainTilePower( m_kernels, diff, T, bitDepth, ofTile ) && staysStill( ofTile ) )
+    {
+      overBefore.push_back( repeatTellingPower( ofTile ) / before );
+    }
+  }
+  // the grain the picture's differences do not show because it repeats (repeatedGrainFactor)
+  const double repeated = repeatedGrainFactor( overBefore, quarters );
+  for( LostGrainSpectrum& s : spectra )
+  {
+    if( repeated == 0.0 )
+    {
+      s.temporalQuarterTiles = 0;
+    }
+    for( int b = 0; repeated != 1.0 && b < LOST_GRAIN_BANDS; b++ )
+    {
+      for( int d = 0; d < LOST_GRAIN_DIRECTIONS; d++ )
+      {
+        s.temporal[ b ][ d ] *= repeated;
+      }
+    }
   }
   std::sort( spectra.begin(), spectra.end(), []( const LostGrainSpectrum& a, const LostGrainSpectrum& b ) { return a.mean8 < b.mean8; } );
 }
 
+// The grain the coding lost is what it removed, power( orig - reco ), but not all it removed is grain: at the long
+// periods most of it is coding error and coarse content it smoothed or shifted, which stays from picture to picture and
+// would be put back as grain. So the lost grain is at most the grain the tiles hold, what changes between the picture
+// before and this one (LostGrainSpectrum::temporal): the mean of each over its tiles before the lower one is taken,
+// since single tiles' powers are too noisy to compare. The Beekeeper (4K HDR film scan, QP 31, preset fast), in the
+// fit's own tiles: at periods of 25-12.5 samples the coding took 3.14 where the grain is 1.37, at 12.5-6.25 samples
+// 3.78 against 2.78, at 6.25-3.125 samples 4.60 against 4.26. Fitted to all the coding took, the decoded grain read 1.27
+// times the tiles' grain at periods of 25 to 6.25 samples, above the tolerance of 1.05.
+// The grain is that of the tiles that stand still, which holds for the moving ones of their brightness as well: it is
+// the film's. So it also holds from picture to picture and from scene to scene, and where the pictures a fit pools have
+// too few tiles standing still to tell it, the tiles of that brightness of the pictures coded before tell it.
+
+// The grain of an intensity interval's tiles is known from 48 of them that stand still: the band of the longest fitted
+// periods has about 31 coefficients per tile and direction, so that many give its power to 3.5 %. It is also how much
+// is remembered of the pictures coded before, per 8-bit tile mean (rememberTileGrain). In quarters of a tile, as
+// LostGrainSpectrum counts them.
+static constexpr int TILE_GRAIN_KNOWN_QUARTER_TILES = 4 * 48;
+
+// A pooled picture's grain is compared with the pool's from this band on, periods of 12.5 samples or less: there a
+// tile has enough coefficients that one picture's reading is neither noise nor slow shading. At periods of 25-12.5
+// samples, one picture read the grain of Top Gun's hangar at 0.67 of the pool's where the bound of the pool alone held
+// steady over the shot.
+static constexpr int TILE_GRAIN_SHARE_FIRST_BAND = 2;
+// The least of the readings of the pooled pictures (the latest of each temporal layer), each noisy, reads low,
+// and the bound swings from set to set with it: the bound is let this much above it, in amplitude. Without it, The
+// Beekeeper's grain read 0.89 of the target on average against 0.92 with it, and its tile spread and picture jump were
+// 0.044 and 0.079 against 0.034 and 0.043 (0.031 and 0.042 bounded by the pool alone); Top Gun's hangar read 0.90
+// against 0.93.
+static constexpr double TILE_GRAIN_SLACK = 1.05;
+
+// The grain of one pooled picture, ofPicture (its sums of the interval's tiles), as a share of ofPool's over the bands
+// from TILE_GRAIN_SHARE_FIRST_BAND on and both directions; what the picture lacks of TILE_GRAIN_KNOWN_QUARTER_TILES
+// standing tiles counts as ofPool's grain, as does a picture with none (share 1).
+static double pictureGrainShare( const LostGrainSpectrum& ofPicture, const FGAnalyzer::TileGrain& ofPool )
+{
+  const int known = std::min( TILE_GRAIN_KNOWN_QUARTER_TILES, ofPicture.temporalQuarterTiles );
+  if( known <= 0 )
+  {
+    return 1.0;
+  }
+  double ofPictureSum = 0.0, ofPoolSum = 0.0;
+  for( int b = TILE_GRAIN_SHARE_FIRST_BAND; b < LostGrainSpectrum::BANDS; b++ )
+  {
+    for( int d = 0; d < LostGrainSpectrum::DIRECTIONS; d++ )
+    {
+      // the sums count a tile's power with its share of a whole tile, the count is in quarters
+      ofPictureSum += ofPicture.temporal[ b ][ d ] * 4 / ofPicture.temporalQuarterTiles;
+      ofPoolSum    += ofPool.power[ b ][ d ];
+    }
+  }
+  if( ofPoolSum <= 0.0 )
+  {
+    return 1.0;
+  }
+  return ( known * ofPictureSum / ofPoolSum + ( TILE_GRAIN_KNOWN_QUARTER_TILES - known ) )
+         / TILE_GRAIN_KNOWN_QUARTER_TILES;
+}
+
+// What the pooled pictures lack of TILE_GRAIN_KNOWN_QUARTER_TILES standing tiles is made up by the pictures coded
+// before, and what those lack too counts as tiles whose grain is all the coding took, which is the fit without any
+// knowledge of the grain: the grain moves between the three by the tiles each has, and no count of tiles switches it.
+// With a count that did (12 standing tiles of the pool, and of every picture fitted alone, else all the coding took),
+// the brightest interval of Top Gun's sky, with 0 to 19 standing tiles among 12 to 22 per picture, had the count in 7 of
+// 65 pictures fitted alone and not in the others, and the first picture of a scene, which has no picture of its scene
+// before it, was fitted to all the coding took and the next one to the grain: the decoded grain stepped by 0.126 of
+// itself from the one to the other (hangar; 0.072 at that cut when fitted to all the coding took throughout), and by
+// 0.529 against 0.400 into a scene with no standing tiles at all (sky).
+// One SEI covers a set of pictures, and the grain varies from picture to picture: The Beekeeper (4K HDR film scan)
+// swings about 3.5x in grain power on a 24-picture cycle. Its set 72-103 was bounded at Cb periods of 12.5-6.25 samples
+// to a power of 0.151 where its pictures held 0.059 to 0.204, and the synthesized Cb grain read 1.24 of the target at
+// picture 100 (0.89 bounded as follows). So the grain is at most that of the least grainy pooled picture
+// (pictureGrainShare, with TILE_GRAIN_SLACK), as one share of the pool's in every band: the least per band, from
+// different pictures, made the bound jump (The Beekeeper's grain then stepped by up to 0.073 of itself from one
+// picture to the next, against 0.042 bounded by the pool alone and 0.043 by one share). A picture's missing standing
+// tiles count as the pool's, so that a picture with few barely moves the bound: bounded by its own lost grain there,
+// a picture with one standing tile set gangster's bound at 0.36 of the pool's.
+FGAnalyzer::TileGrain FGAnalyzer::tileGrain( const LostGrainPower& pooled, const LostGrainSpectrum& earlier,
+                                             const std::vector<LostGrainSpectrum>& ofPictures )
+{
+  TileGrain grain;
+  if( pooled.quarterTiles <= 0 )
+  {
+    return grain;
+  }
+  const int ofPool    = pooled.temporalQuarterTiles;
+  const int ofEarlier = std::min( earlier.temporalQuarterTiles, std::max( 0, TILE_GRAIN_KNOWN_QUARTER_TILES - ofPool ) );
+  const int unknown   = std::max( 0, TILE_GRAIN_KNOWN_QUARTER_TILES - ofPool - ofEarlier );
+  grain.unknownShare  = double( unknown ) / TILE_GRAIN_KNOWN_QUARTER_TILES;
+  for( int b = 0; b < LostGrainPower::BANDS; b++ )
+  {
+    for( int d = 0; d < LostGrainPower::DIRECTIONS; d++ )
+    {
+      double sum = ofPool * pooled.temporal[ b ][ d ] + unknown * pooled.lost[ b ][ d ];
+      if( ofEarlier > 0 )
+      {
+        // earlier's sums count a tile's power with its share of a whole tile, its count is in quarters
+        sum += ofEarlier * earlier.temporal[ b ][ d ] * 4 / earlier.temporalQuarterTiles;
+      }
+      grain.power[ b ][ d ] = sum / ( ofPool + ofEarlier + unknown );
+    }
+  }
+  // at most the least grainy picture's share of it (shares are taken of the pool's grain, then it is bounded)
+  double leastShare = 1.0;
+  for( const LostGrainSpectrum& ofPicture : ofPictures )
+  {
+    leastShare = std::min( leastShare, pictureGrainShare( ofPicture, grain ) );
+  }
+  constexpr double SLACK_POWER = TILE_GRAIN_SLACK * TILE_GRAIN_SLACK;
+  for( int b = 0; b < LostGrainPower::BANDS; b++ )
+  {
+    for( int d = 0; d < LostGrainPower::DIRECTIONS; d++ )
+    {
+      grain.power[ b ][ d ] = std::min( grain.power[ b ][ d ], SLACK_POWER * ( leastShare * grain.power[ b ][ d ] ) );
+    }
+  }
+  return grain;
+}
+
+// Per 8-bit tile mean the sums of the latest 48 standing tiles (TILE_GRAIN_KNOWN_QUARTER_TILES) count: older ones fade
+// as new ones of their brightness come, and not with the pictures, so a scene under a moving camera keeps the grain of
+// the scene before it however long it lasts.
+void FGAnalyzer::rememberTileGrain( const std::vector<LostGrainSpectrum>& ofPicture, std::vector<LostGrainSpectrum>& earlier )
+{
+  constexpr int MEANS = 256;
+  if( earlier.empty() )
+  {
+    earlier.resize( MEANS );
+    for( int mean8 = 0; mean8 < MEANS; mean8++ )
+    {
+      earlier[ mean8 ].mean8 = mean8;
+    }
+  }
+  for( const LostGrainSpectrum& s : ofPicture )
+  {
+    if( s.temporalQuarterTiles <= 0 )
+    {
+      continue;
+    }
+    LostGrainSpectrum& e = earlier[ s.mean8 ];
+    e.temporalQuarterTiles += s.temporalQuarterTiles;
+    const double kept = std::min( 1.0, double( TILE_GRAIN_KNOWN_QUARTER_TILES ) / e.temporalQuarterTiles );
+    for( int b = 0; b < LostGrainSpectrum::BANDS; b++ )
+    {
+      for( int d = 0; d < LostGrainSpectrum::DIRECTIONS; d++ )
+      {
+        e.temporal[ b ][ d ] = kept * ( e.temporal[ b ][ d ] + s.temporal[ b ][ d ] );
+      }
+    }
+    e.temporalQuarterTiles = std::min( e.temporalQuarterTiles, TILE_GRAIN_KNOWN_QUARTER_TILES );
+  }
+}
+
+// --------------------------------------------------------------------------------------------------------------------
+// How the eye weighs the bands
+// --------------------------------------------------------------------------------------------------------------------
+
+double FGAnalyzer::displayLuminance( int level8, DisplayTransfer transfer, bool fullRange )
+{
+  constexpr double MIN_LUMINANCE = 0.1;   // cd/m2: the sensitivity model is not meant for less
+  const double e = Clip3( 0.0, 1.0, double( level8 - black8( fullRange ) ) / ( white8( fullRange ) - black8( fullRange ) ) );
+  double luminance;
+  if( transfer == DISPLAY_PQ )         // the EOTF of SMPTE ST 2084
+  {
+    const double p = std::pow( e, 1.0 / 78.84375 );
+    luminance = 10000.0 * std::pow( std::max( p - 0.8359375, 0.0 ) / ( 18.8515625 - 18.6875 * p ), 1.0 / 0.1593017578125 );
+  }
+  else if( transfer == DISPLAY_HLG )   // ITU-R BT.2100: the inverse OETF, then the OOTF of a 1000 cd/m2 display (gamma 1.2)
+  {
+    constexpr double A = 0.17883277, B = 0.28466892, C = 0.55991073;
+    const double scene = e <= 0.5 ? e * e / 3.0 : ( std::exp( ( e - C ) / A ) + B ) / 12.0;
+    luminance = 1000.0 * std::pow( scene, 1.2 );
+  }
+  else                                 // ITU-R BT.1886: gamma 2.4, white at 100 cd/m2
+  {
+    luminance = 100.0 * std::pow( e, 2.4 );
+  }
+  return std::max( luminance, MIN_LUMINANCE );
+}
+
+// The eye's contrast sensitivity at u cycles per degree and a luminance in cd/m2, for a field of fieldDegrees: Barten's
+// formula (P. G. J. Barten, "Evaluation of subjective image quality with the square-root integral method", J. Opt. Soc.
+// Am. A 7(10), 1990).
+static double contrastSensitivity( double u, double luminance, double fieldDegrees )
+{
+  const double a = 540.0 * std::pow( 1.0 + 0.7 / luminance, -0.2 ) / ( 1.0 + 12.0 / ( fieldDegrees * ( 1.0 + u / 3.0 ) * ( 1.0 + u / 3.0 ) ) );
+  const double b = 0.3 * std::pow( 1.0 + 100.0 / luminance, 0.15 );
+  return a * u * std::exp( -b * u ) * std::sqrt( 1.0 + 0.06 * std::exp( b * u ) );
+}
+
+// The viewing distances the eye's weights are the mean of, in picture heights: the design viewing distances of 3840x2160
+// and 1920x1080 pictures (ITU-R BT.1845-1, Table 1).
+static constexpr double LOST_GRAIN_VIEWING_DISTANCES[ 2 ] = { 1.6, 3.2 };
+
+// The eye's sensitivity to grain power in a band: the squared contrast sensitivity, the mean over BAND_RINGS rings of
+// equal area of the band (the sensitivity changes several times within an octave) and over the viewing distances; the
+// finest band reaches to the highest frequency along an axis. Per distance: samplesPerDegree and the picture's width in
+// degrees.
+static double bandSensitivity( int band, const double samplesPerDegree[ 2 ], const double fieldDegrees[ 2 ], double luminance )
+{
+  constexpr int    BAND_RINGS           = 4;
+  constexpr double RADIUS_PER_FREQUENCY = 2.0 * LOST_GRAIN_TILE;   // the coefficient radius of one cycle per sample
+  const double first = RADIUS_PER_FREQUENCY / LOST_GRAIN_BAND_PERIOD[ band ];
+  const double end   = band < LOST_GRAIN_FINEST ? RADIUS_PER_FREQUENCY / LOST_GRAIN_BAND_PERIOD[ band + 1 ] : LOST_GRAIN_TILE;
+  double sum = 0.0;
+  for( int i = 0; i < BAND_RINGS; i++ )
+  {
+    const double radius    = std::sqrt( first * first + ( i + 0.5 ) / BAND_RINGS * ( end * end - first * first ) );
+    const double frequency = radius / RADIUS_PER_FREQUENCY;   // cycles per sample
+    for( int distance = 0; distance < 2; distance++ )
+    {
+      const double sensitivity = contrastSensitivity( frequency * samplesPerDegree[ distance ], luminance, fieldDegrees[ distance ] );
+      sum += sensitivity * sensitivity;
+    }
+  }
+  return sum;
+}
+
+// A band is fitted where the eye sees grain and the measurement is grain: periods of up to 25 luma samples. Longer
+// periods, up to the longest that luma's bands measure (50 samples), only limit the synthesis (what the coding removed
+// there in a flat tile is partly shading).
+static constexpr double LOST_GRAIN_FITTED_PERIOD = LOST_GRAIN_BAND_PERIOD[ 1 ];
+// The synthesized grain may exceed the lost grain of a band by this factor in amplitude.
+static constexpr double LOST_GRAIN_TOLERANCE = 1.05;
+// In LostGrainBands::allBandsWeight no fitted band counts less than this share of the band the eye weighs most.
+static constexpr double LOST_GRAIN_MIN_WEIGHT = 0.5;
+
+FGAnalyzer::LostGrainBands FGAnalyzer::lostGrainBands( bool chroma420, int pictureWidth, int pictureHeight, double luminance )
+{
+  const int lumaPerSample = chroma420 ? 2 : 1;
+  double samplesPerDegree[ 2 ], fieldDegrees[ 2 ];
+  for( int i = 0; i < 2; i++ )
+  {
+    const double distance       = LOST_GRAIN_VIEWING_DISTANCES[ i ];
+    const double heightDegrees  = 2.0 * std::atan( 0.5 / distance ) * 180.0 / FGA_PI;
+    samplesPerDegree[ i ] = pictureHeight / heightDegrees / lumaPerSample;
+    fieldDegrees    [ i ] = 2.0 * std::atan( 0.5 * pictureWidth / pictureHeight / distance ) * 180.0 / FGA_PI;
+  }
+  LostGrainBands bands;
+  double largest = 0.0;
+  for( int b = 0; b < LostGrainBands::BANDS; b++ )
+  {
+    // the band's shortest period, in luma samples (the finest band has none)
+    const double shortest = b < LOST_GRAIN_FINEST ? lumaPerSample * LOST_GRAIN_BAND_PERIOD[ b + 1 ] : 0.0;
+    if( shortest >= LOST_GRAIN_BAND_PERIOD[ 0 ] )
+    {
+      continue;
+    }
+    bands.tolerance[ b ] = LOST_GRAIN_TOLERANCE * LOST_GRAIN_TOLERANCE;
+    if( shortest < LOST_GRAIN_FITTED_PERIOD )
+    {
+      bands.weight[ b ] = bandSensitivity( b, samplesPerDegree, fieldDegrees, luminance );
+      largest = std::max( largest, bands.weight[ b ] );
+    }
+  }
+  for( int b = 0; b < LostGrainBands::BANDS; b++ )   // the largest weight is 1
+  {
+    if( bands.weight[ b ] > 0.0 )
+    {
+      bands.weight[ b ]        /= largest;
+      bands.allBandsWeight[ b ] = std::max( bands.weight[ b ], LOST_GRAIN_MIN_WEIGHT );
+    }
+  }
+  return bands;
+}
+
+// --------------------------------------------------------------------------------------------------------------------
+// The synthesized grain per band
+// --------------------------------------------------------------------------------------------------------------------
+
+// The share of the variance of the synthesized grain of one cut-off in each of the LOST_GRAIN_COEFFICIENTS lowest
+// coefficients of a tile's 64-point DCT along one direction, and in marginal[ LOST_GRAIN_COEFFICIENTS ] the share of all
+// finer ones; basis[ x * LOST_GRAIN_COEFFICIENTS + u ]: the orthonormal basis function u at sample x. vvdec's pattern is
+// the inverse DCT of white coefficients: for luma 64 points, below 4 x ( cut-off + 1 ); for 4:2:0 chroma 32 points,
+// below 2 x ( c + 1 ), where c is the signalled cut-off doubled and clipped to 14 (vvdec's adapt_chroma_model_values;
+// the signalled cut-off is at least 2). The picture's grain is that pattern cut into blocks of 16 luma samples at
+// random offsets and signs. Within a block the grain's samples are therefore correlated like the sum of the pattern's
+// cosines, and between blocks not at all. The blocks' overlap and the deblocking of their edges are not modelled.
+static void synthesisMarginal( const double* basis, bool chroma420, int cutoff, double* marginal )
+{
+  constexpr int T = LOST_GRAIN_TILE, K = LOST_GRAIN_COEFFICIENTS, MAX_BLOCK = 16;
+  const int patternSize  = chroma420 ? 32 : 64;
+  const int blockSize    = chroma420 ? MAX_BLOCK / 2 : MAX_BLOCK;
+  const int coefficients = chroma420 ? 2 * ( std::min( 14, 2 * cutoff ) + 1 ) : 4 * ( cutoff + 1 );
+  double correlation[ MAX_BLOCK ];   // of two samples of a block, by their distance
+  for( int distance = 0; distance < blockSize; distance++ )
+  {
+    double sum = 0.0;
+    for( int m = 0; m < coefficients; m++ )
+    {
+      sum += std::cos( FGA_PI * m * distance / patternSize );
+    }
+    correlation[ distance ] = sum / coefficients;
+  }
+  double computed = 0.0;
+  for( int u = 0; u < K; u++ )
+  {
+    double power = 0.0;
+    for( int start = 0; start < T; start += blockSize )
+    {
+      for( int x = start; x < start + blockSize; x++ )
+      {
+        for( int x2 = start; x2 < start + blockSize; x2++ )
+        {
+          power += basis[ x * K + u ] * basis[ x2 * K + u ] * correlation[ std::abs( x - x2 ) ];
+        }
+      }
+    }
+    marginal[ u ] = power / T;   // over all 64 coefficients the powers add up to T: the basis is orthonormal
+    computed     += marginal[ u ];
+  }
+  marginal[ K ] = std::max( 0.0, 1.0 - computed );
+}
+
+void FGAnalyzer::initLostGrainShapes()
+{
+  constexpr int T = LOST_GRAIN_TILE, K = LOST_GRAIN_COEFFICIENTS;
+  std::vector<double> basis( T * K );
+  for( int x = 0; x < T; x++ )
+  {
+    for( int u = 0; u < K; u++ )
+    {
+      basis[ x * K + u ] = std::sqrt( ( u ? 2.0 : 1.0 ) / T ) * std::cos( FGA_PI * ( 2 * x + 1 ) * u / ( 2 * T ) );
+    }
+  }
+  // per table (luma, 4:2:0 chroma) and cut-off
+  std::vector<double> marginals( 2 * NUM_CUTOFFS * ( K + 1 ) );
+  auto marginal = [ & ]( int table, int cutoff ) { return &marginals[ ( table * NUM_CUTOFFS + cutoff - 2 ) * ( K + 1 ) ]; };
+  for( int table = 0; table < 2; table++ )
+  {
+    for( int cutoff = 2; cutoff < 2 + NUM_CUTOFFS; cutoff++ )
+    {
+      synthesisMarginal( basis.data(), table == 1, cutoff, marginal( table, cutoff ) );
+    }
+  }
+  m_lostGrainShapes.assign( 2 * NUM_CUTOFFS * NUM_CUTOFFS, LostGrainShape() );
+  for( int table = 0; table < 2; table++ )
+  {
+    for( int h = 2; h < 2 + NUM_CUTOFFS; h++ )
+    {
+      for( int w = 2; w < 2 + NUM_CUTOFFS; w++ )
+      {
+        LostGrainShape& shape      = m_lostGrainShapes[ ( table * NUM_CUTOFFS + h - 2 ) * NUM_CUTOFFS + w - 2 ];
+        const double*   horizontal = marginal( table, h );
+        const double*   vertical   = marginal( table, w );
+        shape.patternStddev = PATTERN_STDDEV[ table ][ h - 2 ][ w - 2 ];
+        shape.blockShare    = BLOCK_VARIANCE_SHARE[ table ][ h - 2 ][ w - 2 ];
+        // the synthesis band-limits a rectangle, so its spectrum is the product of the two directions' marginals
+        for( int v = 0; v < K; v++ )
+        {
+          for( int u = 0; u < K; u++ )
+          {
+            const int b = LOST_GRAIN_BAND_MAP.band[ v ][ u ];
+            if( b >= 0 )
+            {
+              const double share = lostGrainHorizontalShare( u, v );
+              shape.power[ b ][ 0 ] += share * horizontal[ u ] * vertical[ v ];
+              shape.power[ b ][ 1 ] += ( 1.0 - share ) * horizontal[ u ] * vertical[ v ];
+            }
+          }
+        }
+        // beyond the computed coefficients in either direction
+        const double finer = 1.0 - ( 1.0 - horizontal[ K ] ) * ( 1.0 - vertical[ K ] );
+        shape.power[ LOST_GRAIN_FINEST ][ 0 ] += 0.5 * finer;
+        shape.power[ LOST_GRAIN_FINEST ][ 1 ] += 0.5 * finer;
+        for( int b = 0; b < LOST_GRAIN_BANDS; b++ )
+        {
+          for( int d = 0; d < LOST_GRAIN_DIRECTIONS; d++ )
+          {
+            shape.amplitude[ b ][ d ] = std::sqrt( shape.power[ b ][ d ] );
+          }
+        }
+      }
+    }
+  }
+}
+
+const FGAnalyzer::LostGrainShape& FGAnalyzer::lostGrainShape( bool chroma420, int h, int w ) const
+{
+  CHECKD( m_lostGrainShapes.empty(), "the lost-grain shapes are set by init() with the improved analysis" );
+  h = Clip3( 2, 14, h ); w = Clip3( 2, 14, w );
+  return m_lostGrainShapes[ ( ( chroma420 ? 1 : 0 ) * NUM_CUTOFFS + h - 2 ) * NUM_CUTOFFS + w - 2 ];
+}
+
 // The synthesized grain of scaling factor s at cut-offs (h, w): standard deviation sigma = s x PATTERN_STDDEV /
-// 2^(l + 14 - bitDepth), of which a 16x16 block keeps BLOCK_VARIANCE_SHARE of the variance, spread over the coefficients
-// like the product of the synthesis's horizontal and vertical marginals (GRAIN_SPECTRUM_MARGINALS: the synthesis
-// band-limits a rectangle, so its spectrum is close to separable).
+// 2^(l + 14 - bitDepth), of which a 16x16 block keeps BLOCK_VARIANCE_SHARE of the variance.
 int FGAnalyzer::equalPowerScale( int s, bool chroma420, int h0, int w0, int h, int w )
 {
   const int table = chroma420 ? 1 : 0;
   h0 = Clip3( 2, 14, h0 ); w0 = Clip3( 2, 14, w0 ); h = Clip3( 2, 14, h ); w = Clip3( 2, 14, w );
   const double amp0 = PATTERN_STDDEV[ table ][ h0 - 2 ][ w0 - 2 ] * std::sqrt( BLOCK_VARIANCE_SHARE[ table ][ h0 - 2 ][ w0 - 2 ] );
   const double amp  = PATTERN_STDDEV[ table ][ h - 2 ][ w - 2 ] * std::sqrt( BLOCK_VARIANCE_SHARE[ table ][ h - 2 ][ w - 2 ] );
-  return std::min( MAX_STANDARD_DEVIATION, (int) ( s * amp0 / amp + 0.5 ) );
+  return (int) ( s * amp0 / amp + 0.5 );
 }
 
-int FGAnalyzer::lostGrainCapScale( int s0, bool chroma420, int h0, int w0, int h, int w )
+int FGAnalyzer::lostGrainCapScale( int s0, bool chroma420, int h0, int w0, int h, int w, int largestScale, double unknownShare )
 {
-  // never above MAX_SCALING_FACTOR, like every scaling factor the analyzer signals (vvdec's x86 synthesis sign-extends 128 and up)
-  return std::min( MAX_SCALING_FACTOR, (int) ( equalPowerScale( s0, chroma420, h0, w0, h, w ) * std::sqrt( LOST_GRAIN_CAP_POWER ) + 0.5 ) );
-}
-
-// The u + v frequency groups of the fit: 1-2, 3-5, 6-8, 9-12, 13-30 (the group of DCT coefficient k of a 16x16 block).
-static constexpr int LOST_GRAIN_GROUP_END[ FGAnalyzer::LostGrainPower::GROUPS ] = { 2, 5, 8, 12, 30 };
-
-static int lostGrainGroup( int k )
-{
-  const int f = k / 16 + k % 16;
-  int g = 0;
-  while( f > LOST_GRAIN_GROUP_END[ g ] )
+  if( unknownShare <= 0.0 )
   {
-    g++;
+    return largestScale;
   }
-  return g;
+  return std::min( largestScale, (int) ( equalPowerScale( s0, chroma420, h0, w0, h, w ) * std::sqrt( LOST_GRAIN_CAP_POWER / unknownShare ) + 0.5 ) );
 }
 
-// The fit also tells the two directions apart: the share of coefficient k (u = k / 16 horizontal, v = k % 16 vertical
-// frequency) in direction 0 (u > v: detail that varies along x); the diagonal (u == v) counts half in each. Grain whose
-// cut-offs (h, w) are swapped has the same power per u + v group, so a fit by u + v alone picks the shift (dh, dw) or its
-// transpose by chance and can synthesize grain stretched across the lost grain's direction (streaks): on the fast preset's
-// q23 film scan bk_1191 the coding lost fine-band grain at x / y 0.47-0.93 and the synthesis put it back at 1.39-1.89.
-static double lostGrainHorizontalShare( int k )
+// The analyzer chooses the log2 scale factor so that its largest scaling factor just fits MAX_SCALING_FACTOR
+// (getSignalledParameters), which leaves the fit little room above the analyzer's grain, and less at coarser cut-offs:
+// their pattern is weaker, so the same grain needs a larger scaling factor. The fit may therefore pass
+// MAX_SCALING_FACTOR by up to this many bits, as far as the log2 scale factor can drop by them: twice the scaling factor
+// for a coarser pattern and twice for LOST_GRAIN_CAP_POWER.
+static constexpr int LOST_GRAIN_HEADROOM_BITS = 2;
+static constexpr int MIN_LOG2_SCALE_FACTOR    = 2;   // the smallest the synthesis supports
+
+int FGAnalyzer::lostGrainLargestScale( int log2ScaleFactor )
 {
-  const int u = k / 16, v = k % 16;
-  return u > v ? 1.0 : u < v ? 0.0 : 0.5;
+  return MAX_SCALING_FACTOR << Clip3( 0, LOST_GRAIN_HEADROOM_BITS, log2ScaleFactor - MIN_LOG2_SCALE_FACTOR );
 }
 
-FGAnalyzer::LostGrainPower FGAnalyzer::lostGrainPower( const double orig[ 256 ], const double reco[ 256 ], int blocks )
+int FGAnalyzer::lostGrainSignalledScales( int log2ScaleFactor, SeiFgc::CompModel compModel[ MAX_NUM_COMP ] )
 {
-  LostGrainPower p;
-  p.blocks = blocks;
-  if( blocks <= 0 )
+  int largest = 0;
+  for( int c = 0; c < MAX_NUM_COMP; c++ )
   {
-    return p;
-  }
-  for( int k = 1; k < 256; k++ )
-  {
-    const int    g  = lostGrainGroup( k );
-    const double wx = lostGrainHorizontalShare( k );
-    p.orig[ g ][ 0 ] += wx * orig[ k ] / blocks;
-    p.orig[ g ][ 1 ] += ( 1.0 - wx ) * orig[ k ] / blocks;
-    p.reco[ g ][ 0 ] += wx * reco[ k ] / blocks;
-    p.reco[ g ][ 1 ] += ( 1.0 - wx ) * reco[ k ] / blocks;
-  }
-  return p;
-}
-
-// The fit compares the reconstruction plus the synthesis with the original per u + v group of the 16x16 DCT. The lowest
-// group (u + v = 1, 2) is not fitted: there the coding ADDS power (blocking, ringing; nocturne_grain at q23 reconstructs more
-// than the original), so a fit including it pulls the scale down while the fine band stays short. It only limits the
-// synthesis: coarse grain lifts it too (on Top Gun's dark intervals the synthesis about doubled its power), which reads as
-// grain the coding never lost.
-static constexpr int LOST_GRAIN_FIRST_FITTED_GROUP = 1;
-// Grain put back beyond what the coding lost counts this many times more than grain missing (the coded picture keeps some
-// grain of its own at high rates, so too much is worse than too little); the same weight applies to lifting the lowest group.
-static constexpr double LOST_GRAIN_OVERSHOOT_WEIGHT = 4.0;
-
-// The fit's cost of synthesized grain of variance var whose power per unit variance per group and direction is
-// synthPower: the lowest group's lift above the larger of the original's and the reconstruction's power, then the squared
-// log ratios of reconstruction plus synthesis to the original over the fitted groups, both directions, overshoot weighted.
-static double lostGrainCost( const FGAnalyzer::LostGrainPower& power, double var,
-                             const double synthPower[][ FGAnalyzer::LostGrainPower::DIRECTIONS ] )
-{
-  double cost = 0.0;
-  for( int d = 0; d < FGAnalyzer::LostGrainPower::DIRECTIONS; d++ )
-  {
-    const double floor0 = std::max( power.orig[ 0 ][ d ], power.reco[ 0 ][ d ] );
-    if( floor0 > 0 )
+    for( int i = 0; compModel[ c ].presentFlag && i < compModel[ c ].numIntensityIntervals; i++ )
     {
-      const double r = std::log( ( power.reco[ 0 ][ d ] + var * synthPower[ 0 ][ d ] + 1e-9 ) / floor0 );
-      cost += r > 0 ? LOST_GRAIN_OVERSHOOT_WEIGHT * r * r : 0.0;
+      largest = std::max( largest, compModel[ c ].intensityValues[ i ].compModelValue[ 0 ] );
     }
   }
-  for( int g = LOST_GRAIN_FIRST_FITTED_GROUP; g < FGAnalyzer::LostGrainPower::GROUPS; g++ )
+  int bits = 0;
+  while( ( largest >> bits ) > MAX_SCALING_FACTOR && log2ScaleFactor - bits > MIN_LOG2_SCALE_FACTOR )
   {
-    for( int d = 0; d < FGAnalyzer::LostGrainPower::DIRECTIONS; d++ )
+    bits++;
+  }
+  for( int c = 0; bits > 0 && c < MAX_NUM_COMP; c++ )
+  {
+    for( int i = 0; compModel[ c ].presentFlag && i < compModel[ c ].numIntensityIntervals; i++ )
     {
-      if( power.orig[ g ][ d ] > 0 )
-      {
-        const double r = std::log( ( power.reco[ g ][ d ] + var * synthPower[ g ][ d ] + 1e-9 ) / power.orig[ g ][ d ] );
-        cost += ( r > 0 ? LOST_GRAIN_OVERSHOOT_WEIGHT : 1.0 ) * r * r;
-      }
+      int& scale = compModel[ c ].intensityValues[ i ].compModelValue[ 0 ];
+      scale = std::min( MAX_SCALING_FACTOR, ( scale + ( 1 << ( bits - 1 ) ) ) >> bits );
+    }
+  }
+  return bits;
+}
+
+// --------------------------------------------------------------------------------------------------------------------
+// The fit
+// --------------------------------------------------------------------------------------------------------------------
+
+// Synthesized grain beyond the lost grain of a band counts this many times more than grain missing: where a fit must err,
+// it gives too little grain (the coded picture keeps some grain of its own, and too much grain shows as noise).
+static constexpr double LOST_GRAIN_OVERSHOOT_WEIGHT = 4.0;
+// Every band and direction may also get this share of all the lost grain's power, whatever it lost itself: without it
+// a band that lost nothing (the coding keeps the coarsest grain longest) would allow no grain at all, since every
+// cut-off's grain reaches down to the longest periods.
+static constexpr double LOST_GRAIN_ALLOWANCE_FLOOR = 0.01;
+
+// The mismatch between synthesized grain of the given amplitudes and the lost grain: per band and direction the squared
+// difference of their amplitudes times the band's weight (one of FGAnalyzer::LostGrainBands' two sets; 0: the band is
+// only limited), and LOST_GRAIN_OVERSHOOT_WEIGHT times that where the synthesis is the stronger one. In squared sample
+// values, so the intervals' costs can be added.
+static double lostGrainCost( const FGAnalyzer::LostGrainTarget& target, const double weight[],
+                             const double amplitude[][ LOST_GRAIN_DIRECTIONS ] )
+{
+  double cost = 0.0;
+  for( int b = 0; b < LOST_GRAIN_BANDS; b++ )
+  {
+    for( int d = 0; d < LOST_GRAIN_DIRECTIONS; d++ )
+    {
+      const double excess = amplitude[ b ][ d ] - target.amplitude[ b ][ d ];
+      cost += weight[ b ] * ( excess > 0.0 ? LOST_GRAIN_OVERSHOOT_WEIGHT : 1.0 ) * excess * excess;
     }
   }
   return cost;
 }
 
-FGAnalyzer::LostGrainShape FGAnalyzer::lostGrainShape( bool chroma420, int h, int w )
+// The bands that count are to get back the lost grain, at most their tolerance times it.
+FGAnalyzer::LostGrainTarget FGAnalyzer::lostGrainTarget( const LostGrainPower& power, const LostGrainBands& bands )
 {
-  constexpr int N = 16;
-  const int table = chroma420 ? 1 : 0;
-  h = Clip3( 2, 14, h ); w = Clip3( 2, 14, w );
-  const auto& m = GRAIN_SPECTRUM_MARGINALS[ table ][ h - 2 ][ w - 2 ];
-  double shapeSum = 0.0;
-  for( int k = 1; k < N * N; k++ )
+  LostGrainTarget target;
+  target.unknownGrainShare = power.unknownGrainShare;
+  if( power.quarterTiles <= 0 )
   {
-    shapeSum += m[ 0 ][ k / N ] * m[ 1 ][ k % N ];
+    return target;
   }
-  LostGrainShape shape;
-  shape.patternStddev = PATTERN_STDDEV[ table ][ h - 2 ][ w - 2 ];
-  shape.blockShare    = BLOCK_VARIANCE_SHARE[ table ][ h - 2 ][ w - 2 ];
-  // per group and direction: the synthesis's power per unit grain variance
-  const double share = shape.blockShare;
-  for( int k = 1; k < N * N; k++ )
+  double lost[ LOST_GRAIN_BANDS ][ LOST_GRAIN_DIRECTIONS ], total = 0.0;
+  for( int b = 0; b < LOST_GRAIN_BANDS; b++ )
   {
-    const double p  = N * N * share * m[ 0 ][ k / N ] * m[ 1 ][ k % N ] / shapeSum;
-    const double wx = lostGrainHorizontalShare( k );
-    shape.power[ lostGrainGroup( k ) ][ 0 ] += wx * p;
-    shape.power[ lostGrainGroup( k ) ][ 1 ] += ( 1.0 - wx ) * p;
+    for( int d = 0; d < LOST_GRAIN_DIRECTIONS; d++ )
+    {
+      lost[ b ][ d ]             = bands.tolerance[ b ] > 0.0 ? power.lost[ b ][ d ] : 0.0;
+      target.amplitude[ b ][ d ] = std::sqrt( lost[ b ][ d ] );
+      total                     += lost[ b ][ d ];
+    }
   }
-  return shape;
+  for( int b = 0; b < LOST_GRAIN_BANDS; b++ )
+  {
+    for( int d = 0; d < LOST_GRAIN_DIRECTIONS; d++ )
+    {
+      target.allowance[ b ][ d ] = bands.tolerance[ b ] > 0.0 ? bands.tolerance[ b ] * lost[ b ][ d ] + LOST_GRAIN_ALLOWANCE_FLOOR * total
+                                                              : -1.0;
+    }
+  }
+  const double none[ LOST_GRAIN_BANDS ][ LOST_GRAIN_DIRECTIONS ] = {};
+  target.seenCostOfNone     = lostGrainCost( target, bands.weight, none );
+  target.allBandsCostOfNone = lostGrainCost( target, bands.allBandsWeight, none );
+  return target;
 }
 
-double FGAnalyzer::lostGrainFit( const LostGrainPower& power, int bitDepth, bool chroma420, int log2ScaleFactor, int s0, int h0,
-                                 int w0, const LostGrainShape& shape, int& scale )
+// The allowances are hard limits: the cost alone lets a fine band pass its tolerance where that lifts a coarse band the
+// eye weighs more.
+static bool lostGrainExceedsAllowance( const FGAnalyzer::LostGrainTarget& target, const double synthesized[][ LOST_GRAIN_DIRECTIONS ] )
 {
-  scale = s0;
-  if( power.blocks <= 0 || s0 <= 0 )
+  for( int b = 0; b < LOST_GRAIN_BANDS; b++ )
   {
-    return -1.0;
+    for( int d = 0; d < LOST_GRAIN_DIRECTIONS; d++ )
+    {
+      if( target.allowance[ b ][ d ] >= 0.0 && synthesized[ b ][ d ] > target.allowance[ b ][ d ] )
+      {
+        return true;
+      }
+    }
   }
-  const int table = chroma420 ? 1 : 0;
-  h0 = Clip3( 2, 14, h0 ); w0 = Clip3( 2, 14, w0 );
-  const double unit      = 1.0 / double( 1 << ( log2ScaleFactor + 14 - bitDepth ) );
-  const double sigma0    = s0 * PATTERN_STDDEV[ table ][ h0 - 2 ][ w0 - 2 ] * unit;
-  const double power0    = sigma0 * sigma0 * BLOCK_VARIANCE_SHARE[ table ][ h0 - 2 ][ w0 - 2 ];   // the analyzer's grain
-  const double share     = shape.blockShare;
-  const double sigmaUnit = shape.patternStddev * unit;
+  return false;
+}
+
+// The scaling factor in 0 .. maxScale of the least cost (by the bands' weights given) among those within the
+// allowances; synthesizedAt( s, power ) gives the synthesized power per band and direction at scaling factor s. The
+// synthesized power rises with the scaling factor, so the search ends at the first one that exceeds an allowance.
+// Returns the cost.
+template<typename SynthesizedAt>
+static double leastCostScale( const FGAnalyzer::LostGrainTarget& target, const double weight[], int maxScale, SynthesizedAt synthesizedAt, int& scale )
+{
   double best = -1.0;
-  for( int s = 0; s <= MAX_STANDARD_DEVIATION; s++ )
+  for( int s = 0; s <= maxScale; s++ )
   {
-    const double var = ( s * sigmaUnit ) * ( s * sigmaUnit );
-    if( var * share > power0 * LOST_GRAIN_CAP_POWER * ( 1.0 + 1e-9 ) )
+    double synthesized[ LOST_GRAIN_BANDS ][ LOST_GRAIN_DIRECTIONS ], amplitude[ LOST_GRAIN_BANDS ][ LOST_GRAIN_DIRECTIONS ];
+    synthesizedAt( s, synthesized );
+    if( s > 0 && lostGrainExceedsAllowance( target, synthesized ) )
     {
       break;
     }
-    const double cost = lostGrainCost( power, var, shape.power );
+    for( int b = 0; b < LOST_GRAIN_BANDS; b++ )
+    {
+      for( int d = 0; d < LOST_GRAIN_DIRECTIONS; d++ )
+      {
+        amplitude[ b ][ d ] = std::sqrt( synthesized[ b ][ d ] );
+      }
+    }
+    const double cost = lostGrainCost( target, weight, amplitude );
     if( best < 0 || cost < best )
     {
       best  = cost;
@@ -3699,9 +4468,163 @@ double FGAnalyzer::lostGrainFit( const LostGrainPower& power, int bitDepth, bool
   return best;
 }
 
-int FGAnalyzer::lostGrainCapScaleAr( int s0 )
+// leastCostScale for grain whose amplitude in every band and direction is the scaling factor times perScale, without
+// the search: the cost is then a sum of convex quadratics of the scaling factor s, each steeper from the s at which its
+// band's synthesized amplitude reaches the lost one (its reach). Between two reaches the cost's derivative is linear in
+// s, so the least cost over the reals is where it crosses 0 in the first such segment that holds that point, and the
+// best scaling factor is the whole number just below or just above it (the lower of equal ones), at most the largest
+// within the allowances.
+static double leastCostLinearScale( const FGAnalyzer::LostGrainTarget& target, const double weight[],
+                                    const double perScale[][ LOST_GRAIN_DIRECTIONS ], int maxScale, int& scale )
 {
-  return std::min( MAX_SCALING_FACTOR, (int) ( s0 * std::sqrt( LOST_GRAIN_CAP_POWER ) + 0.5 ) );
+  constexpr int TERMS = LOST_GRAIN_BANDS * LOST_GRAIN_DIRECTIONS;
+  // the largest scaling factor whose synthesized power ( s perScale )^2 is within every allowance
+  int limit = maxScale;
+  for( int b = 0; b < LOST_GRAIN_BANDS; b++ )
+  {
+    for( int d = 0; d < LOST_GRAIN_DIRECTIONS; d++ )
+    {
+      const double a = perScale[ b ][ d ], allowance = target.allowance[ b ][ d ];
+      if( allowance < 0.0 || a <= 0.0 )
+      {
+        continue;
+      }
+      const double estimate = std::sqrt( allowance ) / a;
+      int s = estimate >= limit ? limit : (int) estimate;
+      while( s < limit && ( ( s + 1 ) * a ) * ( ( s + 1 ) * a ) <= allowance )
+      {
+        s++;
+      }
+      while( s > 0 && ( s * a ) * ( s * a ) > allowance )
+      {
+        s--;
+      }
+      limit = s;
+    }
+  }
+
+  // the terms of the cost that change with s, by their reach; half the derivative is s * slope - offset
+  struct Term
+  {
+    double reach, weightedSquare, weightedProduct;   // reach; weight * a^2; weight * a * lost amplitude
+  };
+  Term   terms[ TERMS ];
+  int    numTerms = 0;
+  double slope = 0.0, offset = 0.0;   // below every reach
+  for( int b = 0; b < LOST_GRAIN_BANDS; b++ )
+  {
+    for( int d = 0; d < LOST_GRAIN_DIRECTIONS; d++ )
+    {
+      const double a = perScale[ b ][ d ], t = target.amplitude[ b ][ d ];
+      if( weight[ b ] > 0.0 && a > 0.0 )
+      {
+        // inserted in order of reach (at most TERMS of them)
+        const Term term = { t / a, weight[ b ] * a * a, weight[ b ] * a * t };
+        int        k    = numTerms++;
+        for( ; k > 0 && terms[ k - 1 ].reach > term.reach; k-- )
+        {
+          terms[ k ] = terms[ k - 1 ];
+        }
+        terms[ k ] = term;
+        slope     += term.weightedSquare;
+        offset    += term.weightedProduct;
+      }
+    }
+  }
+  double least = 0.0;   // the s of the least cost over the reals; 0 where the cost does not change with s
+  double low   = 0.0;   // the start of the segment
+  for( int k = 0; numTerms > 0; )
+  {
+    // beyond its reach a term counts LOST_GRAIN_OVERSHOOT_WEIGHT times
+    while( k < numTerms && terms[ k ].reach <= low )
+    {
+      slope  += ( LOST_GRAIN_OVERSHOOT_WEIGHT - 1.0 ) * terms[ k ].weightedSquare;
+      offset += ( LOST_GRAIN_OVERSHOOT_WEIGHT - 1.0 ) * terms[ k ].weightedProduct;
+      k++;
+    }
+    const double root = offset / slope;   // slope > 0: every term has some
+    if( k == numTerms || root <= terms[ k ].reach )
+    {
+      least = std::max( low, root );
+      break;
+    }
+    low = terms[ k ].reach;
+  }
+
+  auto costAt = [ & ]( int s )
+  {
+    double amplitude[ LOST_GRAIN_BANDS ][ LOST_GRAIN_DIRECTIONS ];
+    for( int b = 0; b < LOST_GRAIN_BANDS; b++ )
+    {
+      for( int d = 0; d < LOST_GRAIN_DIRECTIONS; d++ )
+      {
+        amplitude[ b ][ d ] = s * perScale[ b ][ d ];
+      }
+    }
+    return lostGrainCost( target, weight, amplitude );
+  };
+  if( least >= limit )
+  {
+    scale = limit;
+    return costAt( limit );
+  }
+  const int    below     = (int) least;
+  const double costBelow = costAt( below ), costAbove = costAt( below + 1 );
+  scale = costAbove < costBelow ? below + 1 : below;
+  return std::min( costBelow, costAbove );
+}
+
+FGAnalyzer::LostGrainFit FGAnalyzer::lostGrainFit( const LostGrainTarget& target, const LostGrainBands& bands, int bitDepth, bool chroma420,
+                                                   int log2ScaleFactor, int s0, int h0, int w0, const LostGrainShape& shape, int largestScale )
+{
+  LostGrainFit fit;
+  fit.scale = s0;
+  if( target.seenCostOfNone < 0.0 || s0 <= 0 )
+  {
+    return fit;
+  }
+  const int table = chroma420 ? 1 : 0;
+  h0 = Clip3( 2, 14, h0 ); w0 = Clip3( 2, 14, w0 );
+  const double unit      = 1.0 / double( 1 << ( log2ScaleFactor + 14 - bitDepth ) );
+  const double sigma0    = s0 * PATTERN_STDDEV[ table ][ h0 - 2 ][ w0 - 2 ] * unit;
+  const double power0    = sigma0 * sigma0 * BLOCK_VARIANCE_SHARE[ table ][ h0 - 2 ][ w0 - 2 ];   // the analyzer's grain
+  const double sigmaUnit = shape.patternStddev * unit;
+  // Up to the largest scaling factor that can be signalled (coarser cut-offs need a larger one for the same grain power,
+  // and the cost of one that cannot be signalled would let the caller choose cut-offs whose grain then falls short), and
+  // to LOST_GRAIN_CAP_POWER over the tiles' unknown grain share times the analyzer's grain power (lostGrainCapScale).
+  const double unknown  = target.unknownGrainShare;
+  const double capSigma = unknown > 0.0 ? std::sqrt( power0 * LOST_GRAIN_CAP_POWER / unknown * ( 1.0 + 1e-9 ) / shape.blockShare ) : 0.0;
+  const int    maxScale = unknown > 0.0 ? std::min( largestScale, (int) ( capSigma / sigmaUnit ) ) : largestScale;
+  // the synthesized amplitude per band and direction is the scaling factor times this
+  double perScale[ LOST_GRAIN_BANDS ][ LOST_GRAIN_DIRECTIONS ];
+  for( int b = 0; b < LOST_GRAIN_BANDS; b++ )
+  {
+    for( int d = 0; d < LOST_GRAIN_DIRECTIONS; d++ )
+    {
+      perScale[ b ][ d ] = sigmaUnit * shape.amplitude[ b ][ d ];
+    }
+  }
+  // the eye's weights fit the grain; the other cost is of that grain
+  fit.seenCost = leastCostLinearScale( target, bands.weight, perScale, maxScale, fit.scale );
+  double fitted[ LOST_GRAIN_BANDS ][ LOST_GRAIN_DIRECTIONS ];
+  for( int b = 0; b < LOST_GRAIN_BANDS; b++ )
+  {
+    for( int d = 0; d < LOST_GRAIN_DIRECTIONS; d++ )
+    {
+      fitted[ b ][ d ] = fit.scale * perScale[ b ][ d ];
+    }
+  }
+  fit.allBandsCost = lostGrainCost( target, bands.allBandsWeight, fitted );
+  return fit;
+}
+
+int FGAnalyzer::lostGrainCapScaleAr( int s0, double unknownShare )
+{
+  if( unknownShare <= 0.0 )
+  {
+    return MAX_SCALING_FACTOR;
+  }
+  return std::min( MAX_SCALING_FACTOR, (int) ( s0 * std::sqrt( LOST_GRAIN_CAP_POWER / unknownShare ) + 0.5 ) );
 }
 
 // The synthesis rounds the grain it adds to whole sample values. Gaussian grain of standard deviation stddev (in sample
@@ -3738,67 +4661,104 @@ static void roundedGrain( double stddev, double& gain, double& errorVariance )
   errorVariance = std::max( 0.0, outputVariance - gain * gain * stddev * stddev );
 }
 
-// The most a band of reconstruction plus synthesis may exceed the original's power in the fit of the auto-regressive
-// model: 1.1 times in amplitude.
-static constexpr double LOST_GRAIN_AR_MAX_OVERSHOOT = 1.1 * 1.1;
-
-double FGAnalyzer::lostGrainFitAr( const LostGrainPower& power, const ArGrain& grain, int s0, int& scale )
+double FGAnalyzer::lostGrainFitAr( const LostGrainPower& power, const LostGrainBands& bands, const ArGrain& grain, int s0, int& scale )
 {
   scale = s0;
-  if( power.blocks <= 0 || s0 <= 0 )
+  if( power.quarterTiles <= 0 || s0 <= 0 )
   {
     return -1.0;
   }
-  // the number of coefficients per group and direction: the rounding error has the same power in every coefficient
-  double coefficients[ LostGrainPower::GROUPS ][ LostGrainPower::DIRECTIONS ] = {};
-  for( int k = 1; k < BLOCK_SIZE * BLOCK_SIZE; k++ )
-  {
-    coefficients[ lostGrainGroup( k ) ][ 0 ] += lostGrainHorizontalShare( k );
-    coefficients[ lostGrainGroup( k ) ][ 1 ] += 1.0 - lostGrainHorizontalShare( k );
-  }
-  const int cap = lostGrainCapScaleAr( s0 );
-  double best = -1.0;
-  for( int s = 0; s <= cap; s++ )
+  // The filter's grain has the same shape at every strength, so more of it at the coarse periods is also more at the
+  // finest: the allowances end the search, and up to them the cost decides, by the weights that count every fitted band
+  // (this model has no cut-offs to choose by them afterwards).
+  const LostGrainTarget target = lostGrainTarget( power, bands );
+  return leastCostScale( target, bands.allBandsWeight, lostGrainCapScaleAr( s0, power.unknownGrainShare ), [ & ]( int s, double synthesized[][ LOST_GRAIN_DIRECTIONS ] )
   {
     double gain, errorVariance;
     roundedGrain( s * grain.stddevPerScale, gain, errorVariance );
     const double variance = gain * gain * s * grain.stddevPerScale * s * grain.stddevPerScale;   // of the filtered part
-    double synthesized[ LostGrainPower::GROUPS ][ LostGrainPower::DIRECTIONS ];
-    for( int g = 0; g < LostGrainPower::GROUPS; g++ )
+    for( int b = 0; b < LOST_GRAIN_BANDS; b++ )
     {
-      for( int d = 0; d < LostGrainPower::DIRECTIONS; d++ )
+      for( int d = 0; d < LOST_GRAIN_DIRECTIONS; d++ )
       {
-        synthesized[ g ][ d ] = variance * grain.bandPower[ g ][ d ] + errorVariance * coefficients[ g ][ d ];
+        synthesized[ b ][ d ] = variance * grain.bandPower[ b ][ d ] + errorVariance * grain.whitePower[ b ][ d ];
       }
     }
-    // The cost alone lets a band end far above the original where the coding lost mostly coarse grain: the filter's grain
-    // has the same shape at every strength, so more of it at the coarse frequencies is also more at the finest (Top Gun's
-    // sky: the decoded picture with grain had 1.47-1.49 of the source's finest band, to lift u + v 3-5 from 0.37-0.39 of
-    // the source's to 0.43-0.44). So no band from u + v = 3 may end more than LOST_GRAIN_AR_MAX_OVERSHOOT above the
-    // original's power; a little above is accepted where the cost finds the bands better matched on average. Bands where
-    // the reconstruction alone is above the original do not count: no grain can change that.
-    // The synthesized power grows with the scaling factor, so the search ends at the first one that exceeds.
-    bool exceeds = false;
-    for( int g = LOST_GRAIN_FIRST_FITTED_GROUP; g < LostGrainPower::GROUPS && s > 0; g++ )
+  }, scale );
+}
+
+// The AR filter's grain per band of a tile (ArSpectrum::tileBands) and that of white noise, whose power is the same in
+// every coefficient of the tile.
+FGAnalyzer::ArGrain FGAnalyzer::arGrain( const std::vector<int>& modelValues, int log2ScaleFactor, int bitDepth, bool luma )
+{
+  constexpr int T = LOST_GRAIN_TILE;
+  const double one = 1 << log2ScaleFactor;
+  const int coef[ 6 ] = { 0, modelValues[ 1 ], 0, modelValues[ 3 ], modelValues[ 4 ], modelValues[ 5 ] };
+
+  static const ArSpectrum arSpectrum;
+  ArGrain grain;
+  grain.stddevPerScale = std::ldexp( AR_PATTERN_STDDEV[ luma ? 0 : 1 ] * std::sqrt( arEnergy( coef, log2ScaleFactor ) ), -( log2ScaleFactor + 10 - bitDepth ) );
+  // as in fitArFilter: the chroma spectrum is the one vvdec synthesizes
+  arSpectrum.tileBands( coef[ 1 ] / one, coef[ 3 ] / one, coef[ 5 ] / one, coef[ 4 ] / one, luma ? nullptr : &AR_SYNTHESIS_RATIO_CHROMA[ 0 ][ 0 ],
+                        grain.bandPower );
+  for( int v = 0; v < T; v++ )
+  {
+    for( int u = 0; u < T; u++ )
     {
-      for( int d = 0; d < LostGrainPower::DIRECTIONS; d++ )
+      const int b = lostGrainBandOf( u, v );
+      if( b >= 0 )
       {
-        exceeds = exceeds || ( power.reco[ g ][ d ] <= power.orig[ g ][ d ]
-                               && power.reco[ g ][ d ] + synthesized[ g ][ d ] > LOST_GRAIN_AR_MAX_OVERSHOOT * power.orig[ g ][ d ] );
+        const double share = lostGrainHorizontalShare( u, v );
+        grain.whitePower[ b ][ 0 ] += share / ( T * T );
+        grain.whitePower[ b ][ 1 ] += ( 1.0 - share ) / ( T * T );
       }
-    }
-    if( exceeds )
-    {
-      break;
-    }
-    const double cost = lostGrainCost( power, 1.0, synthesized );
-    if( best < 0 || cost < best )
-    {
-      best  = cost;
-      scale = s;
     }
   }
-  return best;
+  return grain;
+}
+
+// The shares of the variance of an AR filter's grain per band and direction of a 64x64 tile. The grain's spectrum is
+// smooth, so a coefficient's power is the density at its frequency, the mean of both signs of the vertical frequency,
+// which a DCT does not tell apart, and the filter's spectrum is not symmetric (its left and left-left taps); that the
+// synthesis cuts the grain into blocks is not modelled. chromaRatio: for chroma, what vvdec synthesizes of the analytic
+// spectrum per coefficient of a 16x16 DCT (AR_SYNTHESIS_RATIO_CHROMA, [ vertical * 16 + horizontal ]), else nullptr.
+void ArSpectrum::tileBands( double a1, double a3, double a5, double r, const float* chromaRatio,
+                            double bandPower[][ LostGrainSpectrum::DIRECTIONS ] ) const
+{
+  // coefficient u of the tile's DCT has the frequency pi u / T, that of density bin u
+  constexpr int T = LOST_GRAIN_TILE, BINS = DENSITY_BINS;
+  static_assert( BINS == 2 * T, "the tile's coefficients are the density's bins" );
+  for( int b = 0; b < LOST_GRAIN_BANDS; b++ )
+  {
+    std::fill_n( bandPower[ b ], LOST_GRAIN_DIRECTIONS, 0.0 );
+  }
+  double total = 0.0;
+  for( int v = 0; v < T; v++ )
+  {
+    for( int u = 0; u < T; u++ )
+    {
+      double power = 0.5 * ( density( a1, a3, a5, r, u, v ) + density( a1, a3, a5, r, u, ( BINS - v ) % BINS ) );
+      if( chromaRatio )
+      {
+        power *= chromaRatio[ ( v / 4 ) * 16 + u / 4 ];
+      }
+      total += power;
+      const int b = lostGrainBandOf( u, v );
+      if( b >= 0 )
+      {
+        const double share = lostGrainHorizontalShare( u, v );
+        bandPower[ b ][ 0 ] += share * power;
+        bandPower[ b ][ 1 ] += ( 1.0 - share ) * power;
+      }
+    }
+  }
+  for( int b = 0; b < LOST_GRAIN_BANDS; b++ )
+  {
+    for( int d = 0; d < LOST_GRAIN_DIRECTIONS; d++ )
+    {
+      bandPower[ b ][ d ] /= total;
+    }
+  }
 }
 
 } // namespace vvenc

@@ -46,12 +46,14 @@ POSSIBILITY OF SUCH DAMAGE.
 */
 
 #include "SEIFilmGrainFit.h"
+#include "EncStage.h"
 #include "GOPCfg.h"
 #include "CommonLib/Picture.h"
 #include "CommonLib/Slice.h"
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <limits>
 
 //! \ingroup EncoderLib
@@ -123,7 +125,10 @@ void FilmGrainSei::init( const VVEncCfg& cfg, const GOPCfg& gopCfg, const FGAnal
   m_fitsLostGrain = fitsLostGrain;
   m_analyses      = analyses;
   m_fgcByStartPoc[ std::numeric_limits<int>::min() ] = FilmGrainParam( analyzer, cfg.m_fgaStrength );   // no grain, until the first analysis measures it
-  m_fit.init( cfg, gopCfg, analyzer );
+  if( fitsLostGrain )
+  {
+    m_fit.init( cfg, gopCfg, analyzer );
+  }
 }
 
 // Runs in the finish task of a picture (several at once): changes only the picture.
@@ -387,12 +392,41 @@ bool FilmGrainSei::accessUnit( Picture& pic, const Slice& slice, SeiFgc& sei )
 // FGLostGrainFit: what the grain is
 // ====================================================================================================================
 
+// The display's transfer function: PQ and HLG from the HDR mode; every other mode, a PQ stream tagged only in its VUI
+// included, is taken as SDR, as the rest of the encoder takes it.
+static FGAnalyzer::DisplayTransfer displayTransfer( vvencHDRMode hdrMode )
+{
+  switch( hdrMode )
+  {
+  case VVENC_HDR_PQ:
+  case VVENC_HDR_PQ_BT2020:
+    return FGAnalyzer::DISPLAY_PQ;
+  case VVENC_HDR_HLG:
+  case VVENC_HDR_HLG_BT2020:
+    return FGAnalyzer::DISPLAY_HLG;
+  default:
+    return FGAnalyzer::DISPLAY_GAMMA;
+  }
+}
+
 void FGLostGrainFit::init( const VVEncCfg& cfg, const GOPCfg& gopCfg, const FGAnalyzer& analyzer )
 {
   m_encCfg               = &cfg;
   m_analyzer             = &analyzer;
   m_lostGrainLayerWeight = gopCfg.getNumPicsPerTLayer();
   m_lostGrainLatest.resize( m_lostGrainLayerWeight.size() );
+
+  constexpr int NUM_LEVELS = 256, MID_GREY = 128;   // 8 bits
+  const FGAnalyzer::DisplayTransfer transfer  = displayTransfer( cfg.m_HdrMode );
+  const bool                        fullRange = cfg.m_videoFullRangeFlag;
+  m_lumaBands.resize( NUM_LEVELS );
+  for( int level = 0; level < NUM_LEVELS; level++ )
+  {
+    m_lumaBands[ level ] = FGAnalyzer::lostGrainBands( false, cfg.m_SourceWidth, cfg.m_SourceHeight,
+                                                       FGAnalyzer::displayLuminance( level, transfer, fullRange ) );
+  }
+  m_chromaBands = FGAnalyzer::lostGrainBands( cfg.m_internChromaFormat == CHROMA_420, cfg.m_SourceWidth, cfg.m_SourceHeight,
+                                              FGAnalyzer::displayLuminance( MID_GREY, transfer, fullRange ) );
 }
 
 // The film grain SEIs are fitted to the grain the coding lost: with the improved analysis (--fga 2 and 3), in the final
@@ -403,18 +437,33 @@ bool FGLostGrainFit::isUsed( const VVEncCfg& cfg, bool finalPass, bool preAnalys
          && finalPass && !preAnalysis;
 }
 
-// The grain the coding of a picture lost, for its film grain SEI: per component, the summed 16x16 DCT spectra of the
-// original's smoothest blocks and of the reconstruction, per 8-bit block mean (the intensity intervals are known only when the
+// The grain the coding of a picture lost, for its film grain SEI: per component, what the coding took from the
+// original's smoothest flat 64x64 tiles, per band and 8-bit tile mean (the intensity intervals are known only when the
 // SEI is written). Runs when the picture is finished, before its reconstruction can be released; only where the
 // lost-grain fit uses them (isUsed, xFitToLostGrain): pic.lostGrain, written only here.
+// Beside it, the grain those tiles hold, from the original of the picture before it in output order (the link QPA reads
+// too, PreProcess::xLinkPrevQpaBufs, made for the fit also without QPA and held until the picture is encoded): of the two
+// neighbours it is the one that is always there. The next one may belong to a group of pictures that has not arrived,
+// or be coded already with its source lent to new input (EncGOP::xReleasePictures). Not across a scene cut, where the
+// difference is of two scenes, and not for the first picture, which is linked to itself. The original two before it, by
+// the same link, tells where the one before it repeats part of its grain (FGAnalyzer::lostGrainSpectra): only where both
+// are of the picture's scene, so not for the picture after a scene cut either (every picture carries the latest cut
+// before it).
 void FGLostGrainFit::measure( Picture& pic ) const
 {
+  const bool startsScene   = pic.m_picShared->fgaSceneCut();
+  const bool secondOfScene = pic.m_picShared->fgaLastSceneCutPoc() == pic.poc - 1;
   std::shared_ptr<LostGrainMeasure> lost = std::make_shared<LostGrainMeasure>();
   for( int c = 0; c < getNumberValidComponents( pic.chromaFormat ); c++ )
   {
-    const ComponentID compId = ComponentID( c );
-    m_analyzer->lostGrainSpectra( pic.getOrigBuf( compId ), pic.getRecoBuf( compId ),
-                                  m_encCfg->m_internalBitDepth[ toChannelType( compId ) ], lost->spectra[ c ] );
+    const ComponentID compId   = ComponentID( c );
+    const CPelBuf     org      = pic.getOrigBuf( compId );
+    const CPelBuf     linked   = pic.getOrigBufPrev( compId, PREV_FRAME_1 );
+    const CPelBuf     prevOrg  = startsScene || linked.buf == org.buf ? CPelBuf() : linked;
+    const CPelBuf     prevOrg2 = !prevOrg.buf || secondOfScene ? CPelBuf() : pic.getOrigBufPrev( compId, PREV_FRAME_2 );
+    m_analyzer->lostGrainSpectra( org, pic.getRecoBuf( compId ), prevOrg, prevOrg2,
+                                  m_encCfg->m_internalBitDepth[ toChannelType( compId ) ], compId == COMP_Y,
+                                  m_encCfg->m_videoFullRangeFlag, lost->spectra[ c ] );
   }
   pic.lostGrain = std::move( lost );
 }
@@ -481,7 +530,8 @@ static void signalBothCutoffs( SeiFgc::CompModel& cm )
 }
 
 // Keeps the spectra of a written picture as the latest of its temporal layer, with the shot of its parameter set, for
-// the lost-grain fits (xFitToLostGrain); the picture's own are released.
+// the lost-grain fits (xFitToLostGrain); the picture's own are released. The grain the tiles of the layer's picture
+// before held is remembered as it leaves the pool (m_tileGrain), in coding order.
 void FGLostGrainFit::keep( Picture& pic, const Slice& slice, int shotStartPoc )
 {
   if( slice.TLayer >= m_lostGrainLatest.size() )
@@ -494,6 +544,7 @@ void FGLostGrainFit::keep( Picture& pic, const Slice& slice, int shotStartPoc )
   latest.intra        = slice.isIntra();
   for( int c = 0; c < MAX_NUM_COMP; c++ )
   {
+    FGAnalyzer::rememberTileGrain( latest.spectra[ c ], m_tileGrain[ c ] );
     // none from a picture without a measure
     latest.spectra[ c ] = pic.lostGrain ? std::move( pic.lostGrain->spectra[ c ] ) : std::vector<LostGrainSpectrum>();
   }
@@ -544,21 +595,47 @@ void FGLostGrainFit::fitAlone( int shotStartPoc, ChromaFormat chromaFormat, SeiF
   xFitToLostGrain( shotStartPoc, chromaFormat, 1, state, sei );
 }
 
+// The intensity interval of the component's message an 8-bit tile mean belongs to: the first one holding it; -1: none.
+static int intervalOf( const SeiFgc::CompModel& cm, int mean8 )
+{
+  for( int i = 0; i < cm.numIntensityIntervals; i++ )
+  {
+    const SeiFgc::CompModelIntensityValues& iv = cm.intensityValues[ i ];
+    if( mean8 >= iv.intensityIntervalLowerBound && mean8 <= iv.intensityIntervalUpperBound )
+    {
+      return i;
+    }
+  }
+  return -1;
+}
+
+// Adds the tiles and powers of a spectrum to sums (of an intensity interval).
+static void addSpectrum( const LostGrainSpectrum& s, LostGrainSpectrum& sums )
+{
+  for( int b = 0; b < LostGrainSpectrum::BANDS; b++ )
+  {
+    for( int d = 0; d < LostGrainSpectrum::DIRECTIONS; d++ )
+    {
+      sums.lost    [ b ][ d ] += s.lost    [ b ][ d ];
+      sums.temporal[ b ][ d ] += s.temporal[ b ][ d ];
+    }
+  }
+  sums.quarterTiles         += s.quarterTiles;
+  sums.temporalQuarterTiles += s.temporalQuarterTiles;
+}
+
 // Fits a message to the grain the coding lost, in sei (the parameter set's): the analyzer measures the source's grain,
-// but the coding keeps part of it (the full synthesis would add it twice) and loses the fine band first (the analyzer's
-// cut-offs are those of the source's grain). Per component and intensity interval, the spectra of the latest written
-// picture of each temporal layer in the shot (the current one included), each per block and weighted by its layer's
-// pictures per GOP, so that the pool stands for a GOP's pictures; then xFitLostGrain or xFitLostGrainAr, limited by
-// state over numPics pictures.
+// but the coding keeps part of it (the full synthesis would add it twice) and loses the fine grain first (the analyzer's
+// cut-offs are those of the source's grain). Per component and intensity interval, the lost grain of the latest written
+// picture of each temporal layer in the shot (the current one included), each per tile and weighted by its layer's
+// pictures per GOP, so that the pool stands for a GOP's pictures, at most the grain the tiles hold
+// (FGAnalyzer::tileGrain: the pool's standing tiles, then those of the pictures coded before outside the pool, then all
+// the coding took, and at most that of the least grainy of the pool's pictures); then xFitLostGrain or xFitLostGrainAr,
+// limited by state over numPics pictures. The frequency model's scaling factors can come out above the largest one
+// signalled (FGAnalyzer::lostGrainLargestScale): the SEI's log2 scale factor is then lowered for them.
 void FGLostGrainFit::xFitToLostGrain( int shotStartPoc, ChromaFormat chromaFormat, int numPics, LostGrainState& state, SeiFgc& sei ) const
 {
-  constexpr int N = 16 * 16;
-  struct Sums
-  {
-    double orig[ N ] = {};
-    double reco[ N ] = {};
-    int    blocks    = 0;
-  };
+  constexpr int BANDS = LostGrainSpectrum::BANDS, DIRECTIONS = LostGrainSpectrum::DIRECTIONS;
   for( int c = 0; c < getNumberValidComponents( chromaFormat ); c++ )
   {
     SeiFgc::CompModel& cm = sei.compModel[ c ];
@@ -572,8 +649,10 @@ void FGLostGrainFit::xFitToLostGrain( int shotStartPoc, ChromaFormat chromaForma
       signalBothCutoffs( cm );
     }
     const int n = cm.numIntensityIntervals;
-    std::vector<Sums>   pooled( n );
-    std::vector<double> weight( n, 0.0 );
+    std::vector<FGAnalyzer::LostGrainPower> power( n );
+    std::vector<double>                     weight( n, 0.0 ), temporalWeight( n, 0.0 );
+    // per interval, the sums of those of the pool's pictures with standing tiles (FGAnalyzer::tileGrain)
+    std::vector<std::vector<LostGrainSpectrum>> pictureSums( n );
     for( size_t layer = 0; layer < m_lostGrainLatest.size(); layer++ )
     {
       const LostGrainPicture& latest = m_lostGrainLatest[ layer ];
@@ -581,100 +660,229 @@ void FGLostGrainFit::xFitToLostGrain( int shotStartPoc, ChromaFormat chromaForma
       {
         continue;
       }
-      // the picture's sums per interval: a block mean belongs to the first interval holding it
-      std::vector<Sums> sums( n );
+      // the picture's sums per interval
+      std::vector<LostGrainSpectrum> sums( n );
       for( const LostGrainSpectrum& s : latest.spectra[ c ] )
       {
-        for( int i = 0; i < n; i++ )
+        const int i = intervalOf( cm, s.mean8 );
+        if( i >= 0 )
         {
-          const SeiFgc::CompModelIntensityValues& iv = cm.intensityValues[ i ];
-          if( s.mean8 >= iv.intensityIntervalLowerBound && s.mean8 <= iv.intensityIntervalUpperBound )
-          {
-            for( int k = 0; k < N; k++ )
-            {
-              sums[ i ].orig[ k ] += s.orig[ k ];
-              sums[ i ].reco[ k ] += s.reco[ k ];
-            }
-            sums[ i ].blocks += s.blocks;
-            break;
-          }
+          addSpectrum( s, sums[ i ] );
         }
       }
+      // the picture's mean per tile and per standing tile, weighted by its layer
       const double w = m_lostGrainLayerWeight[ layer ];
       for( int i = 0; i < n; i++ )
       {
-        if( sums[ i ].blocks > 0 )
+        if( sums[ i ].quarterTiles > 0 )
         {
-          for( int k = 0; k < N; k++ )
+          for( int b = 0; b < BANDS; b++ )
           {
-            pooled[ i ].orig[ k ] += w * sums[ i ].orig[ k ] / sums[ i ].blocks;
-            pooled[ i ].reco[ k ] += w * sums[ i ].reco[ k ] / sums[ i ].blocks;
+            for( int d = 0; d < DIRECTIONS; d++ )
+            {
+              power[ i ].lost[ b ][ d ] += w * sums[ i ].lost[ b ][ d ] * 4 / sums[ i ].quarterTiles;
+            }
           }
-          pooled[ i ].blocks += sums[ i ].blocks;
-          weight[ i ]        += w;
+          power[ i ].quarterTiles += sums[ i ].quarterTiles;
+          weight[ i ]             += w;
+        }
+        if( sums[ i ].temporalQuarterTiles > 0 )
+        {
+          for( int b = 0; b < BANDS; b++ )
+          {
+            for( int d = 0; d < DIRECTIONS; d++ )
+            {
+              power[ i ].temporal[ b ][ d ] += w * sums[ i ].temporal[ b ][ d ] * 4 / sums[ i ].temporalQuarterTiles;
+            }
+          }
+          power[ i ].temporalQuarterTiles += sums[ i ].temporalQuarterTiles;
+          temporalWeight[ i ]             += w;
+          pictureSums[ i ].push_back( sums[ i ] );
         }
       }
     }
-    // the weighted mean per block, scaled to all pooled blocks (FGAnalyzer::lostGrainPower divides by them), then reduced
-    // to the fit's mean power per frequency group
-    std::vector<FGAnalyzer::LostGrainPower> power( n );
-    for( int i = 0; i < n; i++ )
+    // the grain the tiles of each interval's brightness held in the pictures that left the pool (m_tileGrain)
+    std::vector<LostGrainSpectrum> earlier( n );
+    for( const LostGrainSpectrum& s : m_tileGrain[ c ] )
     {
-      if( weight[ i ] > 0.0 )
+      const int i = intervalOf( cm, s.mean8 );
+      if( i >= 0 )
       {
-        const double perWeight = pooled[ i ].blocks / weight[ i ];
-        for( int k = 0; k < N; k++ )
+        addSpectrum( s, earlier[ i ] );
+      }
+    }
+    // and in the latest pictures of other shots, which are not remembered until a picture of their layer replaces them:
+    // at a cut, the last pictures of the shot before are in neither the pool nor m_tileGrain otherwise
+    for( const LostGrainPicture& latest : m_lostGrainLatest )
+    {
+      if( latest.shotStartPoc == shotStartPoc )
+      {
+        continue;
+      }
+      for( const LostGrainSpectrum& s : latest.spectra[ c ] )
+      {
+        const int i = intervalOf( cm, s.mean8 );
+        if( i >= 0 )
         {
-          pooled[ i ].orig[ k ] *= perWeight;
-          pooled[ i ].reco[ k ] *= perWeight;
+          addSpectrum( s, earlier[ i ] );
         }
       }
-      power[ i ] = FGAnalyzer::lostGrainPower( pooled[ i ].orig, pooled[ i ].reco, pooled[ i ].blocks );
+    }
+    std::vector<FGAnalyzer::LostGrainBands> bands( n );
+    for( int i = 0; i < n; i++ )
+    {
+      // the means over the pool's pictures (without tiles the sums are 0)
+      for( int b = 0; b < BANDS; b++ )
+      {
+        for( int d = 0; d < DIRECTIONS; d++ )
+        {
+          power[ i ].lost    [ b ][ d ] /= weight        [ i ] > 0.0 ? weight        [ i ] : 1.0;
+          power[ i ].temporal[ b ][ d ] /= temporalWeight[ i ] > 0.0 ? temporalWeight[ i ] : 1.0;
+        }
+      }
+      // at most the grain the tiles hold (FGAnalyzer::tileGrain), in every band and direction
+      const FGAnalyzer::TileGrain grain = FGAnalyzer::tileGrain( power[ i ], earlier[ i ], pictureSums[ i ] );
+      for( int b = 0; b < BANDS; b++ )
+      {
+        for( int d = 0; d < DIRECTIONS; d++ )
+        {
+          power[ i ].lost[ b ][ d ] = std::min( power[ i ].lost[ b ][ d ], grain.power[ b ][ d ] );
+        }
+      }
+      power[ i ].unknownGrainShare = grain.unknownShare;
+      const SeiFgc::CompModelIntensityValues& iv = cm.intensityValues[ i ];
+      bands[ i ] = c == COMP_Y ? m_lumaBands[ ( iv.intensityIntervalLowerBound + iv.intensityIntervalUpperBound ) / 2 ] : m_chromaBands;
     }
     const ComponentID compId   = ComponentID( c );
     const int         bitDepth = m_encCfg->m_internalBitDepth[ toChannelType( compId ) ];
     if( arModel )
     {
-      xFitLostGrainAr( c, bitDepth, sei.log2ScaleFactor, numPics, power, state, cm );
+      xFitLostGrainAr( c, bitDepth, sei.log2ScaleFactor, numPics, power, bands, state, cm );
     }
     else
     {
-      xFitLostGrain( c, bitDepth, c != COMP_Y && chromaFormat == CHROMA_420, sei.log2ScaleFactor, numPics, power, state, cm );
+      xFitLostGrain( c, bitDepth, c != COMP_Y && chromaFormat == CHROMA_420, sei.log2ScaleFactor, numPics, power, bands, state, cm );
     }
     eraseOtherIntervals( state.fitted, c, cm );
   }
+  if( sei.filmGrainModelId == 0 )   // the AR model's log2 scale factor is the unit of its filter too: its fit stays in range
+  {
+    sei.log2ScaleFactor -= FGAnalyzer::lostGrainSignalledScales( sei.log2ScaleFactor, sei.compModel );
+  }
 }
 
-// An interval needs this many pooled blocks to be fitted (xFitLostGrain), and this many for a fit with no value of
-// the interval to rise from to go above the analyzer's grain: from fewer, more grain lost than the source has is not
-// credible (a one-picture set after a scene cut fitted 125 from 32 blocks where the analyzer measured 86).
-static constexpr int MIN_POOLED_BLOCKS   = 32;
-static constexpr int MIN_FREE_FIT_BLOCKS = 256;
-
-// One shift (dh, dw) of every interval's cut-offs, the same for all intervals of the component (so the synthesis's limit on
-// different cut-off pairs still holds), chosen by the blocks-weighted sum of the intervals' FGAnalyzer::lostGrainFit costs.
-// Luma shifts only toward finer grain (dh, dw >= 0): the coding loses luma grain from the fine end first. Chroma also shifts
-// toward coarser grain: the coding can lose nearly all of it, and the analyzer's chroma cut-offs can be finer than the
-// chroma grain (Top Gun, 4K HDR: cut-offs 7 / 6 put 49 % of the synthesized U grain at u + v 13-30, where the coding lost
-// 7 % of its U grain, and 10 % at 3-5, where it lost 44 %). Shifts are tried as 0, 1, -1, 2, -2, ... so that the smallest
-// wins a tie. Then per interval the scaling factor fitted at the shifted cut-offs, never more grain
-// power than FGAnalyzer::LOST_GRAIN_CAP_POWER times the analyzer's. An interval needs MIN_POOLED_BLOCKS pooled blocks
-// to be fitted. So that the synthesized grain does not pulse, per fit (state: the last one) the shift moves at most 1 and
-// the scaling factor rises at most max(1, s0 / 8) per 8 of the numPics pictures the fit is for (s0 the analyzer's scaling
-// factor; the analyzer's level within 64 pictures from 0) from its last value (of the interval that overlaps it most)
-// moved to the new cut-offs at equal power; a lower fit is taken at once (a limit on the way down held the grain above
-// the fit for many pictures, see xFitLostGrainAr). With no last value the fit is free, but above the analyzer's grain
-// only from MIN_FREE_FIT_BLOCKS pooled blocks. A fit with nothing to fit keeps the shift, an interval without a fit keeps
-// its last grain power (at first the analyzer's).
-void FGLostGrainFit::xFitLostGrain( int c, int bitDepth, bool chroma420, int log2ScaleFactor, int numPics,
-                                    const std::vector<FGAnalyzer::LostGrainPower>& power, LostGrainState& state,
-                                    SeiFgc::CompModel& cm )
+// A scaling factor in units of the log2 scale factor to, from units of from (rounded): the grain's amplitude is the
+// scaling factor over 2^log2ScaleFactor, and every analysis chooses its log2 scale factor anew
+// (FGAnalyzer::getSignalledParameters).
+static int scaleInUnitsOf( int scale, int from, int to )
 {
-  constexpr int MAX_SHIFT         = 12;
+  return to >= from ? scale << ( to - from ) : ( scale + ( 1 << ( from - to - 1 ) ) ) >> ( from - to );
+}
+
+// An interval needs this many pooled tiles to be fitted (a mean of fewer is not reliable), and this many for a fit with
+// no value of the interval to rise from to go above the analyzer's grain: from fewer, more grain lost than the source
+// has is not credible. The pool counts quarter tiles (LostGrainSpectrum).
+static constexpr int MIN_POOLED_TILES   = 12;
+static constexpr int MIN_FREE_FIT_TILES = 96;
+
+// An interval that never had a fit (too few flat tiles at its intensity) would keep the analyzer's grain, all of the
+// source's grain on top of the grain the coding kept, beside intervals reduced to the grain the coding lost. It takes
+// the share of the analyzer's grain that the nearest fitted interval got, but never more than its own grain.
+// analyzerScale: the analyzer's scaling factors (at the cut-offs used); hasFit: the intervals with a fit of their own,
+// now or before.
+static void scaleUnfittedLikeNeighbours( const std::vector<int>& analyzerScale, const std::vector<char>& hasFit, std::vector<int>& scale )
+{
+  const int n = (int) scale.size();
+  for( int i = 0; i < n; i++ )
+  {
+    if( hasFit[ i ] )
+    {
+      continue;
+    }
+    int nearest = -1;
+    for( int j = 0; j < n; j++ )
+    {
+      if( hasFit[ j ] && analyzerScale[ j ] > 0 && ( nearest < 0 || std::abs( j - i ) < std::abs( nearest - i ) ) )
+      {
+        nearest = j;
+      }
+    }
+    if( nearest >= 0 )
+    {
+      const int like = (int) std::lround( double( analyzerScale[ i ] ) * scale[ nearest ] / analyzerScale[ nearest ] );
+      scale[ i ] = std::min( scale[ i ], like );
+    }
+  }
+}
+
+// The cut-offs are chosen in two steps, with margins in shares of the cost of no grain at all, so that they mean the
+// same whatever the grain's power (a share of 0.01 is the band the eye weighs most missing 10 % of its amplitude). The
+// eye's cost decides first: the pairs whose seen cost is within LOST_GRAIN_MARGIN of the least are candidates. Among
+// them the cost that counts every fitted band decides: the fine grain is kept where that costs the coarse grain little,
+// and pairs the eye cannot tell apart do not take turns with the pictures' noise. The current pair stays while its seen
+// cost is within LOST_GRAIN_KEEP_MARGIN of the least and no candidate's all-bands cost is lower by LOST_GRAIN_MARGIN.
+static constexpr double LOST_GRAIN_MARGIN      = 0.02;
+static constexpr double LOST_GRAIN_KEEP_MARGIN = 0.03;
+
+// The tiles-weighted sums of the intervals' fits (FGAnalyzer::LostGrainFit) at every pair of cut-offs.
+struct LostGrainCutoffCosts
+{
+  std::vector<double> seen, allBands;
+  double              seenOfNone = 0.0, allBandsOfNone = 0.0;
+  explicit LostGrainCutoffCosts( int pairs ) : seen( pairs, 0.0 ), allBands( pairs, 0.0 ) {}
+};
+
+// The pair of cut-offs (its index in costs) the component should have; current: the pair it has, below 0: none yet.
+static int bestLostGrainCutoffs( const LostGrainCutoffCosts& costs, int current )
+{
+  const double leastSeen = *std::min_element( costs.seen.begin(), costs.seen.end() );
+  int best = -1;   // the candidate of the least all-bands cost, the first of equal ones
+  for( int k = 0; k < (int) costs.seen.size(); k++ )
+  {
+    const bool candidate = costs.seen[ k ] <= leastSeen + LOST_GRAIN_MARGIN * costs.seenOfNone;
+    if( candidate && ( best < 0 || costs.allBands[ k ] < costs.allBands[ best ] - 1e-12 ) )
+    {
+      best = k;
+    }
+  }
+  if( current < 0 )
+  {
+    return best;
+  }
+  const bool seenAlike     = costs.seen[ current ] <= leastSeen + LOST_GRAIN_KEEP_MARGIN * costs.seenOfNone;
+  const bool clearlyBetter = costs.allBands[ best ] < costs.allBands[ current ] - LOST_GRAIN_MARGIN * costs.allBandsOfNone;
+  return seenAlike && !clearlyBetter ? current : best;
+}
+
+// One pair of cut-offs for all intensity intervals of the component, whatever the analyzer's: those are the source's
+// grain's, which can be finer than the grain the coding lost, and they change with every analysis and from interval to
+// interval. The pair is chosen from the set's pool by the tiles-weighted sums of the intervals' fits at every pair
+// (FGAnalyzer::lostGrainFit, bestLostGrainCutoffs); so that the synthesized grain does not pulse, it moves at most 1 per
+// cut-off from the pair of the last fit (state). The component's first fit sets the pair freely (until then the
+// analyzer's cut-offs stay), and a fit with nothing to fit keeps it.
+// Then per interval the scaling factor fitted at the pair, never more grain power than FGAnalyzer::LOST_GRAIN_CAP_POWER
+// times the analyzer's, divided by the share of the interval's tile grain that is not known
+// (FGAnalyzer::lostGrainCapScale); an interval needs MIN_POOLED_TILES pooled tiles to be fitted. At the cut-offs of its
+// last value (state; of the interval that overlaps it most) the scaling factor rises at most max(1, s0 / 8) per 8 of
+// the numPics pictures the fit is for (s0 the analyzer's scaling factor: the analyzer's level within 64 pictures from
+// 0); a lower fit is taken at once (a limit on the way down held the grain above the fit for many pictures, see
+// xFitLostGrainAr), and so is a fit at other cut-offs (the last value moved to them at equal power in a 16x16 block is
+// not the same grain to the eye). With no last value the fit is free, but above the analyzer's grain only from
+// MIN_FREE_FIT_TILES pooled tiles. An interval without a fit keeps its last grain power, and one that never had a fit
+// follows its neighbours (scaleUnfittedLikeNeighbours).
+void FGLostGrainFit::xFitLostGrain( int c, int bitDepth, bool chroma420, int log2ScaleFactor, int numPics,
+                                    const std::vector<FGAnalyzer::LostGrainPower>& power,
+                                    const std::vector<FGAnalyzer::LostGrainBands>& bands, LostGrainState& state,
+                                    SeiFgc::CompModel& cm ) const
+{
   // static: the lambdas below read them without a capture (MSVC C3493). The cut-offs' range, which
   // FGAnalyzer::lostGrainShape clips to as well (2 .. 14).
-  static constexpr int MIN_CUTOFF = 2;
-  static constexpr int MAX_CUTOFF = 14;
+  static constexpr int MIN_CUTOFF  = 2;
+  static constexpr int MAX_CUTOFF  = 14;
+  static constexpr int NUM_CUTOFFS = MAX_CUTOFF - MIN_CUTOFF + 1;
+  static constexpr int NUM_PAIRS   = NUM_CUTOFFS * NUM_CUTOFFS;
+  auto cutoff = []( int x ) { return Clip3( MIN_CUTOFF, MAX_CUTOFF, x ); };
+  auto pairOf = []( int h, int w ) { return ( h - MIN_CUTOFF ) * NUM_CUTOFFS + w - MIN_CUTOFF; };
   const int n = cm.numIntensityIntervals;
   std::vector<int> s0( n ), h0( n ), w0( n );   // the analyzer's values
   for( int i = 0; i < n; i++ )
@@ -684,140 +892,114 @@ void FGLostGrainFit::xFitLostGrain( int c, int bitDepth, bool chroma420, int log
     h0[ i ] = v[ 1 ];
     w0[ i ] = v[ 2 ];
   }
-  const bool coarser   = c != COMP_Y;
-  const int  numShifts = coarser ? 2 * MAX_SHIFT + 1 : MAX_SHIFT + 1;
-  auto shiftAt = [coarser]( int k ) { return coarser ? ( k & 1 ? ( k + 1 ) / 2 : -k / 2 ) : k; };
-  auto cutoff  = [coarser]( int x ) { return coarser ? Clip3( MIN_CUTOFF, MAX_CUTOFF, x ) : std::min( MAX_CUTOFF, x ); };
+  // the scaling factors fitted here can be above the largest one signalled (xFitToLostGrain lowers the SEI's log2 scale
+  // factor for them); the values kept for the next fits stay in the analyzer's units
+  const int largestScale = FGAnalyzer::lostGrainLargestScale( log2ScaleFactor );
 
-  // Many shifts give an interval the same clipped cut-offs, so every interval is fitted once per distinct pair, when a
-  // shift first asks for it, and the grain's shape at a pair is computed once for all intervals.
-  static constexpr int NUM_CUTOFFS = MAX_CUTOFF - MIN_CUTOFF + 1;
-  struct Fit
+  // Every interval with enough tiles is fitted at every pair ([ interval ][ pair ]), and the costs of a pair are the
+  // sums of its fits.
+  std::vector<std::vector<FGAnalyzer::LostGrainFit>> fits( n );
+  LostGrainCutoffCosts costs( NUM_PAIRS );
+  bool anyFit = false;
+  for( int i = 0; i < n; i++ )
   {
-    double cost  = 0.0;
-    int    scale = 0;
-    bool   known = false;
-  };
-  struct IntervalFits
-  {
-    Fit at[ NUM_CUTOFFS ][ NUM_CUTOFFS ];
-  };
-  std::vector<IntervalFits>  intervalFits( n );
-  FGAnalyzer::LostGrainShape shapes    [ NUM_CUTOFFS ][ NUM_CUTOFFS ];
-  bool                       shapeKnown[ NUM_CUTOFFS ][ NUM_CUTOFFS ] = {};
-  auto fitAt = [&]( int i, int h, int w ) -> const Fit&
-  {
-    const int hIdx = Clip3( MIN_CUTOFF, MAX_CUTOFF, h ) - MIN_CUTOFF;
-    const int wIdx = Clip3( MIN_CUTOFF, MAX_CUTOFF, w ) - MIN_CUTOFF;
-    Fit& fit = intervalFits[ i ].at[ hIdx ][ wIdx ];
-    if( !fit.known )
+    if( power[ i ].quarterTiles < 4 * MIN_POOLED_TILES )
     {
-      if( !shapeKnown[ hIdx ][ wIdx ] )
-      {
-        shapes    [ hIdx ][ wIdx ] = FGAnalyzer::lostGrainShape( chroma420, hIdx + MIN_CUTOFF, wIdx + MIN_CUTOFF );
-        shapeKnown[ hIdx ][ wIdx ] = true;
-      }
-      fit.cost  = FGAnalyzer::lostGrainFit( power[ i ], bitDepth, chroma420, log2ScaleFactor, s0[ i ], h0[ i ], w0[ i ],
-                                            shapes[ hIdx ][ wIdx ], fit.scale );
-      fit.known = true;
+      continue;
     }
-    return fit;
-  };
-
-  double bestCost = -1.0;
-  int    bestH = 0, bestW = 0;
-  for( int kh = 0; kh < numShifts; kh++ )
-  {
-    const int dh = shiftAt( kh );
-    for( int kw = 0; kw < numShifts; kw++ )
+    const FGAnalyzer::LostGrainTarget target = FGAnalyzer::lostGrainTarget( power[ i ], bands[ i ] );
+    fits[ i ].resize( NUM_PAIRS );
+    for( int pair = 0; pair < NUM_PAIRS; pair++ )
     {
-      const int dw = shiftAt( kw );
-      double total  = 0.0;
-      bool   fitted = false;
-      for( int i = 0; i < n; i++ )
-      {
-        if( power[ i ].blocks < MIN_POOLED_BLOCKS )
-        {
-          continue;
-        }
-        const double cost = fitAt( i, cutoff( h0[ i ] + dh ), cutoff( w0[ i ] + dw ) ).cost;
-        if( cost >= 0 )
-        {
-          total += cost * power[ i ].blocks;
-          fitted = true;
-        }
-      }
-      if( fitted && ( bestCost < 0 || total < bestCost - 1e-12 ) )
-      {
-        bestCost = total;
-        bestH    = dh;
-        bestW    = dw;
-      }
+      const FGAnalyzer::LostGrainShape& shape = m_analyzer->lostGrainShape( chroma420, MIN_CUTOFF + pair / NUM_CUTOFFS, MIN_CUTOFF + pair % NUM_CUTOFFS );
+      FGAnalyzer::LostGrainFit& fit = fits[ i ][ pair ];
+      fit = FGAnalyzer::lostGrainFit( target, bands[ i ], bitDepth, chroma420, log2ScaleFactor, s0[ i ], h0[ i ], w0[ i ], shape, largestScale );
+      costs.seen    [ pair ] += fit.seenCost >= 0 ? fit.seenCost     * power[ i ].quarterTiles : 0.0;
+      costs.allBands[ pair ] += fit.seenCost >= 0 ? fit.allBandsCost * power[ i ].quarterTiles : 0.0;
+    }
+    if( fits[ i ][ 0 ].seenCost >= 0 )   // whether there is anything to fit does not depend on the pair
+    {
+      anyFit = true;
+      costs.seenOfNone     += target.seenCostOfNone     * power[ i ].quarterTiles;
+      costs.allBandsOfNone += target.allBandsCostOfNone * power[ i ].quarterTiles;
     }
   }
-  const auto lastShift = state.shift.find( c );
-  int dh = bestH, dw = bestW;
-  if( lastShift != state.shift.end() )
+  const auto last    = state.cutoffs.find( c );
+  const bool hasPair = last != state.cutoffs.end();
+  int        pairH   = hasPair ? last->second.first  : 0;   // 0: none yet, the analyzer's cut-offs
+  int        pairW   = hasPair ? last->second.second : 0;
+  if( anyFit )   // a fit with nothing to fit records nothing: the component's first real fit then sets the pair freely
   {
-    const int lastH = lastShift->second.first, lastW = lastShift->second.second;
-    dh = bestCost < 0 ? lastH : Clip3( lastH - 1, lastH + 1, bestH );
-    dw = bestCost < 0 ? lastW : Clip3( lastW - 1, lastW + 1, bestW );
-  }
-  if( bestCost >= 0 )   // a fit with nothing to fit records no shift: the first real fit is then free, not 1 per fit from 0
-  {
-    state.shift[ c ] = std::make_pair( dh, dw );
+    const int best = bestLostGrainCutoffs( costs, hasPair ? pairOf( pairH, pairW ) : -1 );
+    const int bestH = MIN_CUTOFF + best / NUM_CUTOFFS, bestW = MIN_CUTOFF + best % NUM_CUTOFFS;
+    pairH = hasPair ? Clip3( pairH - 1, pairH + 1, bestH ) : bestH;
+    pairW = hasPair ? Clip3( pairW - 1, pairW + 1, bestW ) : bestW;
+    state.cutoffs[ c ] = std::make_pair( pairH, pairW );
   }
   // the most the scaling factor may rise over the numPics pictures of the fit, per s0 / 8 (rounded up, at least 1)
   auto riseLimit = [numPics]( int s ) { return std::max( 1, ( s * numPics + 63 ) / 64 ); };
+  std::vector<int>  analyzerScale( n ), scale( n );
+  std::vector<char> hasFit( n );
   for( int i = 0; i < n; i++ )
   {
     SeiFgc::CompModelIntensityValues& iv = cm.intensityValues[ i ];
-    const int h = cutoff( h0[ i ] + dh ), w = cutoff( w0[ i ] + dw );
-    const int analyzerScale = FGAnalyzer::equalPowerScale( s0[ i ], chroma420, h0[ i ], w0[ i ], h, w );   // the analyzer's power
-    const int cap           = FGAnalyzer::lostGrainCapScale( s0[ i ], chroma420, h0[ i ], w0[ i ], h, w );
-    const LostGrainKey key( c, iv.intensityIntervalLowerBound, iv.intensityIntervalUpperBound );
-    // the interval's last value moved to the new cut-offs at equal power; before its first fit, the analyzer's grain, which
-    // is not recorded: the first fit is then free (above the analyzer's only from MIN_FREE_FIT_BLOCKS blocks) instead of
-    // rising from the analyzer's by the limit per fit
-    const auto last   = mostOverlapping( state.fitted, c, iv.intensityIntervalLowerBound, iv.intensityIntervalUpperBound );
-    const bool fitted = last != state.fitted.end();
-    const int  held   = fitted ? FGAnalyzer::equalPowerScale( last->second.scale, chroma420, last->second.h, last->second.w, h, w ) : analyzerScale;
-    int  scale = held;
-    const Fit* lostFit = power[ i ].blocks >= MIN_POOLED_BLOCKS ? &fitAt( i, h, w ) : nullptr;
-    const bool fits    = lostFit && lostFit->cost >= 0;
-    if( fits )
+    const int h = pairH ? pairH : cutoff( h0[ i ] );
+    const int w = pairW ? pairW : cutoff( w0[ i ] );
+    analyzerScale[ i ] = FGAnalyzer::equalPowerScale( s0[ i ], chroma420, h0[ i ], w0[ i ], h, w );   // the analyzer's power
+    const int cap      = FGAnalyzer::lostGrainCapScale( s0[ i ], chroma420, h0[ i ], w0[ i ], h, w, largestScale, power[ i ].unknownGrainShare );
+    // the interval's last value moved to the cut-offs at equal power; before its first fit, the analyzer's grain, which is
+    // not recorded
+    const auto lastFit = mostOverlapping( state.fitted, c, iv.intensityIntervalLowerBound, iv.intensityIntervalUpperBound );
+    const bool fitted  = lastFit != state.fitted.end();
+    const int  held    = fitted ? FGAnalyzer::equalPowerScale( scaleInUnitsOf( lastFit->second.scale, lastFit->second.log2ScaleFactor, log2ScaleFactor ),
+                                                               chroma420, lastFit->second.h, lastFit->second.w, h, w )
+                                : analyzerScale[ i ];
+    scale[ i ] = held;
+    const FGAnalyzer::LostGrainFit* lostFit = fits[ i ].empty() ? nullptr : &fits[ i ][ pairOf( h, w ) ];
+    const bool fitsNow = lostFit && lostFit->seenCost >= 0;
+    if( fitsNow )
     {
-      const int fit = lostFit->scale;
-      scale = fitted                                       ? std::min( fit, held + riseLimit( s0[ i ] ) )
-              : power[ i ].blocks >= MIN_FREE_FIT_BLOCKS ? fit
-                                                           : std::min( fit, analyzerScale );
+      const int  fit         = lostFit->scale;
+      const bool sameCutoffs = fitted && lastFit->second.h == h && lastFit->second.w == w;
+      const bool freeFit     = fitted || power[ i ].quarterTiles >= 4 * MIN_FREE_FIT_TILES;
+      if( sameCutoffs )
+      {
+        scale[ i ] = std::min( fit, held + riseLimit( s0[ i ] ) );
+      }
+      else
+      {
+        scale[ i ] = freeFit ? fit : std::min( fit, analyzerScale[ i ] );
+      }
     }
-    scale = std::min( scale, cap );
-    iv.compModelValue[ 0 ] = scale;
+    scale[ i ]  = std::min( scale[ i ], cap );
+    hasFit[ i ] = fitsNow || fitted;
+    if( hasFit[ i ] )
+    {
+      state.fitted[ LostGrainKey( c, iv.intensityIntervalLowerBound, iv.intensityIntervalUpperBound ) ] = { h, w, scale[ i ], log2ScaleFactor };
+    }
     iv.compModelValue[ 1 ] = h;
     iv.compModelValue[ 2 ] = w;
-    if( fits || fitted )
-    {
-      state.fitted[ key ] = { h, w, scale };
-    }
+  }
+  scaleUnfittedLikeNeighbours( analyzerScale, hasFit, scale );
+  for( int i = 0; i < n; i++ )
+  {
+    cm.intensityValues[ i ].compModelValue[ 0 ] = scale[ i ];
   }
 }
 
-// The lost-grain fit of the auto-regressive model (--fga 3): the filter stays the analyzer's (one per component; fitting
-// its shape to the lost grain as well gained little: on Top Gun's sky the bands u + v 3-5 / 6-8 / 9-12 / 13-30 of
-// reconstruction plus synthesis reached 0.22 / 0.38 / 1.39 / 1.21 of the original's power against 0.21 / 0.31 / 1.32 /
-// 1.33), and every interval's scaling factor is fitted to the grain the coding lost (FGAnalyzer::lostGrainFitAr), at most
-// FGAnalyzer::LOST_GRAIN_CAP_POWER times the analyzer's grain power. Without it the whole analysed grain was synthesized
-// on top of the grain the coding kept. As in xFitLostGrain, an interval needs MIN_POOLED_BLOCKS pooled blocks to be
-// fitted, an interval without a fit keeps its last value (at first the analyzer's; the value of the interval that
-// overlaps it most), and a first fit goes above the analyzer's only from MIN_FREE_FIT_BLOCKS pooled blocks. A fit below
-// the interval's last value (state) is taken at once: a limit on the way down held the grain far above what the fit
-// asked for, and it did so for many pictures (gangster_chase: after one fit of 112 the fits fell to 84 and 48, the value
-// only to 105 and 97, and that picture had 1.96 times the source's finest band between neighbours at 1.0). On the way up the scaling factor
-// rises at most an eighth of its last value per 8 of the numPics pictures of the fit (at least 1, at most s0 / 8 per 8
-// pictures), so that the grain does not pulse; the price is that a value near 0 rises slowly.
+// The lost-grain fit of the auto-regressive model (--fga 3): the filter stays the analyzer's (one per component), and
+// every interval's scaling factor is fitted to the grain the coding lost as the eye sees it (FGAnalyzer::lostGrainFitAr),
+// at most FGAnalyzer::LOST_GRAIN_CAP_POWER times the analyzer's grain power. Without it the whole analysed grain was
+// synthesized on top of the grain the coding kept. As in xFitLostGrain, an interval needs MIN_POOLED_TILES pooled tiles
+// to be fitted, an interval without a fit keeps its last value (the value of the interval that overlaps it most), one
+// that never had a fit follows its neighbours, and a first fit goes above the analyzer's only from MIN_FREE_FIT_TILES
+// pooled tiles. A fit below the interval's last value (state) is taken at once: a limit on the way down held the grain
+// far above what the fit asked for, and it did so for many pictures. On the way up the scaling factor rises at most an
+// eighth of its last value per 8 of the numPics pictures of the fit (at least 1, at most s0 / 8 per 8 pictures), so
+// that the grain does not pulse; the price is that a value near 0 rises slowly.
 void FGLostGrainFit::xFitLostGrainAr( int c, int bitDepth, int log2ScaleFactor, int numPics,
-                                      const std::vector<FGAnalyzer::LostGrainPower>& power, LostGrainState& state,
+                                      const std::vector<FGAnalyzer::LostGrainPower>& power,
+                                      const std::vector<FGAnalyzer::LostGrainBands>& bands, LostGrainState& state,
                                       SeiFgc::CompModel& cm )
 {
   if( cm.numIntensityIntervals == 0 )
@@ -838,7 +1020,8 @@ void FGLostGrainFit::xFitLostGrainAr( int c, int bitDepth, int log2ScaleFactor, 
     {
       if( std::get<0>( fitted.first ) == c && !arGrain.filter.empty() && newGrain.stddevPerScale > 0.0 )
       {
-        fitted.second.scale = (int) std::lround( fitted.second.scale * arGrain.grain.stddevPerScale / newGrain.stddevPerScale );
+        fitted.second.scale           = (int) std::lround( fitted.second.scale * arGrain.grain.stddevPerScale / newGrain.stddevPerScale );
+        fitted.second.log2ScaleFactor = log2ScaleFactor;   // stddevPerScale includes the unit
       }
     }
     arGrain.grain  = newGrain;
@@ -846,29 +1029,42 @@ void FGLostGrainFit::xFitLostGrainAr( int c, int bitDepth, int log2ScaleFactor, 
   }
   const FGAnalyzer::ArGrain& grain = arGrain.grain;
 
-  for( int i = 0; i < cm.numIntensityIntervals; i++ )
+  const int n = cm.numIntensityIntervals;
+  std::vector<int>  analyzerScale( n ), scale( n );
+  std::vector<char> hasFit( n );
+  for( int i = 0; i < n; i++ )
   {
-    SeiFgc::CompModelIntensityValues& iv = cm.intensityValues[ i ];
+    const SeiFgc::CompModelIntensityValues& iv = cm.intensityValues[ i ];
     const int s0 = iv.compModelValue[ 0 ];   // the analyzer's
-    const LostGrainKey key( c, iv.intensityIntervalLowerBound, iv.intensityIntervalUpperBound );
     const auto last   = mostOverlapping( state.fitted, c, iv.intensityIntervalLowerBound, iv.intensityIntervalUpperBound );
     const bool fitted = last != state.fitted.end();
-    int  scale = fitted ? last->second.scale : s0;
+    analyzerScale[ i ] = s0;
+    scale[ i ]         = fitted ? last->second.scale : s0;
     int  fit;
-    const bool fits = power[ i ].blocks >= MIN_POOLED_BLOCKS && FGAnalyzer::lostGrainFitAr( power[ i ], grain, s0, fit ) >= 0;
+    const bool fits = power[ i ].quarterTiles >= 4 * MIN_POOLED_TILES && FGAnalyzer::lostGrainFitAr( power[ i ], bands[ i ], grain, s0, fit ) >= 0;
     if( fits )
     {
-      const int step = std::max( 1, ( std::min( s0, scale ) * numPics + 63 ) / 64 );
-      scale = fitted                                       ? std::min( fit, scale + step )
-              : power[ i ].blocks >= MIN_FREE_FIT_BLOCKS ? fit   // the first fit is free
-                                                           : std::min( fit, s0 );
+      const int step = std::max( 1, ( std::min( s0, scale[ i ] ) * numPics + 63 ) / 64 );
+      if( fitted )
+      {
+        scale[ i ] = std::min( fit, scale[ i ] + step );
+      }
+      else   // the first fit is free
+      {
+        scale[ i ] = power[ i ].quarterTiles >= 4 * MIN_FREE_FIT_TILES ? fit : std::min( fit, s0 );
+      }
     }
-    scale = std::min( scale, FGAnalyzer::lostGrainCapScaleAr( s0 ) );
-    iv.compModelValue[ 0 ] = scale;
-    if( fits || fitted )
+    scale[ i ]  = std::min( scale[ i ], FGAnalyzer::lostGrainCapScaleAr( s0, power[ i ].unknownGrainShare ) );
+    hasFit[ i ] = fits || fitted;
+    if( hasFit[ i ] )
     {
-      state.fitted[ key ] = { 0, 0, scale };
+      state.fitted[ LostGrainKey( c, iv.intensityIntervalLowerBound, iv.intensityIntervalUpperBound ) ] = { 0, 0, scale[ i ], log2ScaleFactor };
     }
+  }
+  scaleUnfittedLikeNeighbours( analyzerScale, hasFit, scale );
+  for( int i = 0; i < n; i++ )
+  {
+    cm.intensityValues[ i ].compModelValue[ 0 ] = scale[ i ];
   }
 }
 

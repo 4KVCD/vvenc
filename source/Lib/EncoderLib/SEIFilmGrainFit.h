@@ -68,7 +68,7 @@ struct Picture;
 // ====================================================================================================================
 
 // The grain the coding of a picture lost (FGLostGrainFit::measure), from the picture's end to its SEI: per component,
-// FGAnalyzer::lostGrainSpectra, in ascending mean8.
+// FGAnalyzer::lostGrainSpectra (with the grain of its tiles that stand still), in ascending mean8.
 struct LostGrainMeasure
 {
   std::vector<LostGrainSpectrum> spectra[ MAX_NUM_COMP ];
@@ -121,7 +121,7 @@ public:
 
 private:
   const VVEncCfg*           m_encCfg   = nullptr;
-  const FGAnalyzer*         m_analyzer = nullptr;   ///< measures the pictures' lost grain (FGAnalyzer::lostGrainSpectra)
+  const FGAnalyzer*         m_analyzer = nullptr;   ///< the lost grain's spectra and the synthesized grain's shapes
   // Per temporal layer, the spectra of its latest written picture (FGAnalyzer::lostGrainSpectra) with the shot of its
   // parameter set, and the layer's pictures per GOP, its weight in the pool of a fit.
   struct LostGrainPicture
@@ -132,14 +132,23 @@ private:
   };
   std::vector<LostGrainPicture> m_lostGrainLatest;
   std::vector<int>              m_lostGrainLayerWeight;
+  // Per component, the grain the tiles held per 8-bit tile mean (FGAnalyzer::rememberTileGrain) in the pictures that
+  // left the pool (keep), in coding order and across shots: the film's grain where a fit's pool has too few tiles that
+  // stand still (FGAnalyzer::tileGrain).
+  std::vector<LostGrainSpectrum> m_tileGrain[ MAX_NUM_COMP ];
+  // How the bands count in the fit (FGAnalyzer::lostGrainBands), at the display luminance of the interval: for luma per
+  // 8-bit level of the interval's middle, for chroma one set (its intervals are of hue: mid grey stands in).
+  std::vector<FGAnalyzer::LostGrainBands> m_lumaBands;
+  FGAnalyzer::LostGrainBands              m_chromaBands;
   // What a fit is limited by, so that the synthesized grain does not pulse: the shot of the last fit that limits the next
   // (at first the first shot, which starts at min) and the first picture of its parameter set (the next fit's rise limit
-  // counts the pictures since), per component and intensity interval its cut-offs and scaling factor, per component its
-  // cut-off shift, and with the auto-regressive model (--fga 3) the grain of the filter last fitted
+  // counts the pictures since), per component and intensity interval its cut-offs and scaling factor (with its unit), per component its
+  // pair of cut-offs, and with the auto-regressive model (--fga 3) the grain of the filter last fitted
   // (FGAnalyzer::arGrain is computed once per filter).
   struct LostGrainFitted
   {
     int h, w, scale;
+    int log2ScaleFactor;   ///< the unit of scale: the log2 scale factor of the analysis it was fitted at
   };
   using LostGrainKey = std::tuple<int, int, int>;   ///< component, interval lower and upper bound
   struct ArGrainOfFilter
@@ -152,7 +161,7 @@ private:
     int                                     shotStartPoc = std::numeric_limits<int>::min();
     int                                     setFirstPoc  = std::numeric_limits<int>::min();
     std::map<LostGrainKey, LostGrainFitted> fitted;
-    std::map<int, std::pair<int, int>>      shift;   ///< component -> (dh, dw)
+    std::map<int, std::pair<int, int>>      cutoffs;   ///< component -> (h, w)
     ArGrainOfFilter                         arGrain[ MAX_NUM_COMP ];
   };
   LostGrainState            m_lostGrainState;
@@ -160,11 +169,13 @@ private:
   void xFitToLostGrain               ( int shotStartPoc, ChromaFormat chromaFormat, int numPics, LostGrainState& state,
                                        SeiFgc& sei ) const;
   static void xFitLostGrainAr        ( int c, int bitDepth, int log2ScaleFactor, int numPics,
-                                       const std::vector<FGAnalyzer::LostGrainPower>& power, LostGrainState& state,
+                                       const std::vector<FGAnalyzer::LostGrainPower>& power,
+                                       const std::vector<FGAnalyzer::LostGrainBands>& bands, LostGrainState& state,
                                        SeiFgc::CompModel& cm );
-  static void xFitLostGrain          ( int c, int bitDepth, bool chroma420, int log2ScaleFactor, int numPics,
-                                       const std::vector<FGAnalyzer::LostGrainPower>& power, LostGrainState& state,
-                                       SeiFgc::CompModel& cm );
+  void xFitLostGrain                 ( int c, int bitDepth, bool chroma420, int log2ScaleFactor, int numPics,
+                                       const std::vector<FGAnalyzer::LostGrainPower>& power,
+                                       const std::vector<FGAnalyzer::LostGrainBands>& bands, LostGrainState& state,
+                                       SeiFgc::CompModel& cm ) const;
 };
 
 // ====================================================================================================================

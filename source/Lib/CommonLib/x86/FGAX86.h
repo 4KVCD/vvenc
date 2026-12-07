@@ -426,6 +426,29 @@ void fgaResidualRowSIMD( const Pel* cur, const Pel* prev, const Pel* next, int n
   fgaResidualRowCore( cur + x, prev + x, next ? next + x : nullptr, n - x, dst + x );
 }
 
+// Running sums of squares (FgaRowKernels::squarePrefix), 4 coefficients per step: their squares as 64-bit integers, two per
+// register (the products of the low 32 bits of each 64-bit lane), the first of each pair added to the second (a byte
+// shift by one lane), then the sum of everything before the pair (the carry). 128-bit registers at every level: AVX2's
+// 4 lanes need cross-lane permutes for the same scan, which made it slower.
+template<X86_VEXT vext>
+void fgaSquarePrefixSIMD( const TCoeff* row, int n, int64_t* prefix )
+{
+  __m128i carry = _mm_setzero_si128();   // the sum of the squares before the pair, in both lanes
+  for( int u = 0; u < n; u += 4 )
+  {
+    const __m128i x  = _mm_loadu_si128( (const __m128i*) ( row + u ) );
+    __m128i       lo = _mm_cvtepi32_epi64( x );                            // row[ u ], row[ u + 1 ]
+    __m128i       hi = _mm_cvtepi32_epi64( _mm_unpackhi_epi64( x, x ) );   // row[ u + 2 ], row[ u + 3 ]
+    lo = _mm_mul_epi32( lo, lo );
+    hi = _mm_mul_epi32( hi, hi );
+    lo = _mm_add_epi64( _mm_add_epi64( lo, _mm_slli_si128( lo, 8 ) ), carry );
+    hi = _mm_add_epi64( _mm_add_epi64( hi, _mm_slli_si128( hi, 8 ) ), _mm_unpackhi_epi64( lo, lo ) );
+    _mm_storeu_si128( (__m128i*) ( prefix + u + 1 ), lo );
+    _mm_storeu_si128( (__m128i*) ( prefix + u + 3 ), hi );
+    carry = _mm_unpackhi_epi64( hi, hi );
+  }
+}
+
 template<X86_VEXT vext>
 void FGAnalyzer::_initFGAnalyzerX86( FgaRowKernels& k )
 {
@@ -438,6 +461,7 @@ void FGAnalyzer::_initFGAnalyzerX86( FgaRowKernels& k )
   k.findEqual = fgaFindEqualSIMD<vext>;
   k.isZeroBlock  = fgaIsZeroBlockSIMD<vext>;
   k.residualRow  = fgaResidualRowSIMD<vext>;
+  k.squarePrefix = fgaSquarePrefixSIMD<vext>;
 }
 
 template void FGAnalyzer::_initFGAnalyzerX86<SIMDX86>( FgaRowKernels& k );

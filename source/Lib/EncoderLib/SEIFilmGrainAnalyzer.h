@@ -95,6 +95,11 @@ struct FgaRowKernels
   // Temporal residual kernel (MCTF::fgaTemporalResidual).
   // Temporal residual of n samples: 2 cur - prev - next, or cur - prev when next is null.
   void ( *residualRow ) ( const Pel* cur, const Pel* prev, const Pel* next, int n, Pel* dst );
+
+  // Lost-grain kernel (FGAnalyzer::lostGrainSpectra).
+  // The running sums of the squares of n coefficients, n a multiple of 4: prefix[ u + 1 ] = row[ 0 ]^2 + ... + row[ u ]^2
+  // (prefix[ 0 ] is not written).
+  void ( *squarePrefix ) ( const TCoeff* row, int n, int64_t* prefix );
 };
 
 // Scalar row kernels for x = xStart to xEnd - 1; the SIMD kernels use them at the picture borders.
@@ -110,16 +115,28 @@ bool fgaIsZeroBlockCore ( const Pel* src, int stride );
 // coefficients are added to sum[ horizontal * 16 + vertical ].
 void fgaSquaredDct16    ( const Pel* src, int stride, int maxRange, double* sum );
 void fgaResidualRowCore ( const Pel* cur, const Pel* prev, const Pel* next, int n, Pel* dst );
+void fgaSquarePrefixCore( const TCoeff* row, int n, int64_t* prefix );
 
-// Film grain analysis: the 16x16 DCT power of a picture component's flat original blocks with one 8-bit block mean, and of
-// the same blocks of the reconstruction, summed over the picture (FGAnalyzer::lostGrainSpectra). The film grain SEI is
-// scaled down to the grain power the coding lost (FGLostGrainFit::xFitToLostGrain).
+// pi, for the film grain analysis (CommonLib has none)
+constexpr double FGA_PI = 3.14159265358979323846;
+
+// Film grain analysis: what the coding of a picture component took from the original's smoothest flat 64x64 tiles with
+// one 8-bit tile mean (FGAnalyzer::lostGrainSpectra): the power per sample of original minus reconstruction in each band
+// of periods and direction, summed over the tiles; and the grain those of the tiles hold whose content stands still. The
+// film grain SEI is fitted to the first, at most the second (FGLostGrainFit::xFitToLostGrain, FGAnalyzer::tileGrain).
 struct LostGrainSpectrum
 {
-  int    mean8  = 0;
-  int    blocks = 0;
-  double orig[ 256 ] = {};
-  double reco[ 256 ] = {};
+  // the bands of periods: 50-25, 25-12.5, 12.5-6.25 and 6.25-3.125 samples of the component, and finer
+  static constexpr int BANDS      = 5;
+  static constexpr int DIRECTIONS = 2;   // 0: the horizontal frequency is the higher one, 1: the vertical one
+  int    mean8        = 0;
+  int    quarterTiles = 0;   // the tiles summed, in quarters of a tile: a half-overlapping tile counts one quarter
+  double lost[ BANDS ][ DIRECTIONS ] = {};   // a tile's power counts with its share of quarterTiles (a whole tile 1)
+  // half the power of the original minus the original of the picture before it in output order, summed like lost over
+  // those of the tiles that show their grain in it (there is a picture before of the same scene, and nothing but the
+  // grain changed from it), counted in quarters of a tile as well
+  int    temporalQuarterTiles = 0;
+  double temporal[ BANDS ][ DIRECTIONS ] = {};
 };
 
 class FGAnalyzer
@@ -151,66 +168,142 @@ public:
   // the log2 scale factor and the component models, with scaling factors calibrated against the synthesis.
   void getSignalledParameters( double strength, int& log2ScaleFactor, SeiFgc::CompModel compModel[ MAX_NUM_COMP ] ) const;
 
-  // The film grain SEI fitted to the grain the coding lost. lostGrainSpectra: for one component of a coded picture, the
-  // summed 16x16 DCT power of the original's smoothest blocks (the 30 % with the least low-frequency power per band of
-  // block means) and of the same blocks of the reconstruction, per 8-bit block mean, in ascending order (read by several
-  // threads at once: it changes no state).
-  void lostGrainSpectra( const CPelBuf& org, const CPelBuf& rec, int bitDepth, std::vector<LostGrainSpectrum>& spectra ) const;
-  // An intensity interval's summed spectra reduced to the mean power per block in each u + v frequency group of the fit,
-  // split by direction (once per interval: it does not depend on the cut-offs tried).
+  // The film grain SEI fitted to the grain the coding lost, as the eye sees it. lostGrainSpectra: for one component of a
+  // coded picture, what the coding took from the original's smoothest flat 64x64 tiles per 8-bit tile mean, in ascending
+  // order. Beside it, the grain those of the tiles hold whose content stands still: half the power of the original minus
+  // prevOrg, the original of the picture before it in output order, raised by what prevOrg2, the one before that, tells
+  // of grain that prevOrg repeats (an empty buffer: there is none of its scene). luma: the component is luma, whose
+  // levels of tile means are of brightness; fullRange: the samples use the full range (black and white are 0 and 255 at
+  // 8 bits, else 16 and 235).
+  void lostGrainSpectra( const CPelBuf& org, const CPelBuf& rec, const CPelBuf& prevOrg, const CPelBuf& prevOrg2,
+                         int bitDepth, bool luma, bool fullRange, std::vector<LostGrainSpectrum>& spectra ) const;
+  // An intensity interval's lost grain: the mean power per sample per band and direction of the tiles pooled for a fit,
+  // and the mean grain of those of them that stand still (LostGrainSpectrum::temporal).
   struct LostGrainPower
   {
-    static constexpr int GROUPS     = 5;
-    static constexpr int DIRECTIONS = 2;   // 0: horizontal frequency dominates (u > v), 1: vertical (v > u)
-    double orig[ GROUPS ][ DIRECTIONS ] = {};
-    double reco[ GROUPS ][ DIRECTIONS ] = {};
-    int    blocks                       = 0;
+    static constexpr int BANDS      = LostGrainSpectrum::BANDS;
+    static constexpr int DIRECTIONS = LostGrainSpectrum::DIRECTIONS;
+    double lost[ BANDS ][ DIRECTIONS ] = {};
+    int    quarterTiles                = 0;   // the pooled tiles, in quarters (LostGrainSpectrum)
+    double temporal[ BANDS ][ DIRECTIONS ] = {};
+    int    temporalQuarterTiles            = 0;     // the pooled tiles that stand still, in quarters
+    double unknownGrainShare               = 1.0;   // once lost is bounded by the tiles' grain: TileGrain::unknownShare
   };
-  static LostGrainPower lostGrainPower( const double orig[ 256 ], const double reco[ 256 ], int blocks );
-  // What lostGrainFit needs of the grain synthesized at cut-offs (h, w), each clipped to 2 .. 14. It depends on nothing
-  // else, so the caller computes it once per pair of cut-offs and fits every intensity interval with it.
+  // The grain an intensity interval's tiles hold, per band and direction like LostGrainPower: the mean of the pooled
+  // pictures' tiles that stand still (LostGrainPower::temporal); where those are few, also of earlier, the sums of the
+  // tiles of the interval's brightness of the pictures coded before (kept by rememberTileGrain, which adds a picture's
+  // spectra to them), and with neither it is all the coding took; then at most the grain of the least grainy of the
+  // pooled pictures, ofPictures (each picture's sums of the interval's tiles). The lost grain fitted is at most this.
+  struct TileGrain
+  {
+    double power[ LostGrainPower::BANDS ][ LostGrainPower::DIRECTIONS ] = {};
+    double unknownShare = 1.0;   // the share of it not known from tiles that stand still: all the coding took
+  };
+  static TileGrain tileGrain( const LostGrainPower& pooled, const LostGrainSpectrum& earlier,
+                              const std::vector<LostGrainSpectrum>& ofPictures );
+  static void      rememberTileGrain( const std::vector<LostGrainSpectrum>& ofPicture, std::vector<LostGrainSpectrum>& earlier );
+  // How the bands count in the fit of one intensity interval of a component.
+  struct LostGrainBands
+  {
+    static constexpr int BANDS = LostGrainPower::BANDS;
+    double weight        [ BANDS ] = {};   // how much grain power in the band counts to the eye, the largest 1; 0: the band is not fitted
+    double allBandsWeight[ BANDS ] = {};   // the same, but no fitted band counts less than a fixed share of the largest
+    double tolerance     [ BANDS ] = {};   // the most synthesized power per lost power; 0: the band does not count at all
+  };
+  // The bands' weights: the eye's contrast sensitivity, squared, at the display luminance (cd/m2), for a picture of
+  // pictureWidth x pictureHeight luma samples seen from two viewing distances (the mean of both). Bands of periods of up
+  // to 25 luma samples are fitted, those up to 50 only limit the synthesis, longer ones do not count.
+  static LostGrainBands lostGrainBands( bool chroma420, int pictureWidth, int pictureHeight, double luminance );
+  // The display's transfer function: gamma 2.4 with white at 100 cd/m2 (ITU-R BT.1886), PQ (SMPTE ST 2084) or HLG
+  // (ITU-R BT.2100, on a 1000 cd/m2 display).
+  enum DisplayTransfer
+  {
+    DISPLAY_GAMMA,
+    DISPLAY_PQ,
+    DISPLAY_HLG
+  };
+  // The luminance in cd/m2 a display gives an 8-bit luma value, at least 0.1.
+  static double displayLuminance( int level8, DisplayTransfer transfer, bool fullRange );
+  // What lostGrainFit needs of the grain synthesized at cut-offs (h horizontal, w vertical), each clipped to 2 .. 14: a
+  // table set by init() with the improved analysis.
   struct LostGrainShape
   {
     double patternStddev = 0.0;   // the grain pattern's standard deviation
     double blockShare    = 0.0;   // the share of the grain's variance a 16x16 block keeps
-    double power[ LostGrainPower::GROUPS ][ LostGrainPower::DIRECTIONS ] = {};   // per unit of grain variance
+    double power    [ LostGrainPower::BANDS ][ LostGrainPower::DIRECTIONS ] = {};   // the shares of the grain's variance
+    double amplitude[ LostGrainPower::BANDS ][ LostGrainPower::DIRECTIONS ] = {};   // their square roots
   };
-  static LostGrainShape lostGrainShape( bool chroma420, int h, int w );
-  // The scaling factor (0 .. MAX_STANDARD_DEVIATION) at the cut-offs of shape whose synthesized grain, added to the
-  // reconstruction, best matches the original's power per u + v frequency group and direction (least squares of the log
-  // ratio, overshoot weighted); the synthesized power is capped at LOST_GRAIN_CAP_POWER times that of the analyzer's scale s0
-  // at its cut-offs (h0, w0). Returns the cost, -1: nothing to fit (scale is then s0).
-  static double lostGrainFit( const LostGrainPower& power, int bitDepth, bool chroma420, int log2ScaleFactor, int s0, int h0,
-                              int w0, const LostGrainShape& shape, int& scale );
-  // The scaling factor at cut-offs (h, w) whose synthesized in-block power equals that of scale s at (h0, w0).
+  const LostGrainShape& lostGrainShape( bool chroma420, int h, int w ) const;
+  // What the synthesis of an intensity interval should put back, the same at every pair of cut-offs: per band and
+  // direction the lost grain's amplitude (0 in the bands that do not count) and the most synthesized power, and the costs
+  // of no grain at all (by LostGrainBands::weight and allBandsWeight), which the costs of a fit are a share of.
+  struct LostGrainTarget
+  {
+    static constexpr int BANDS = LostGrainPower::BANDS, DIRECTIONS = LostGrainPower::DIRECTIONS;
+    double amplitude[ BANDS ][ DIRECTIONS ] = {};
+    double allowance[ BANDS ][ DIRECTIONS ] = {};   // below 0: no limit
+    double seenCostOfNone                   = -1.0;   // below 0: nothing to fit (no tiles pooled)
+    double allBandsCostOfNone               = 0.0;
+    double unknownGrainShare                = 1.0;    // LostGrainPower's, for the cap (lostGrainCapScale)
+  };
+  static LostGrainTarget lostGrainTarget( const LostGrainPower& power, const LostGrainBands& bands );
+  // A fit of the frequency model to the lost grain of an intensity interval at one pair of cut-offs. The costs are in
+  // squared sample values, so the costs of intervals can be added.
+  struct LostGrainFit
+  {
+    int    scale        = 0;      // the fitted scaling factor
+    double seenCost     = -1.0;   // the eye's cost (LostGrainBands::weight) of its grain; below 0: nothing to fit
+    double allBandsCost = 0.0;    // the same grain's cost by LostGrainBands::allBandsWeight
+  };
+  // The scaling factor (0 .. largestScale) at the cut-offs of shape whose synthesized grain the eye sees closest to the
+  // lost grain (target, of lostGrainTarget with bands): the least sum over the fitted bands and directions of the band's
+  // weight times the squared difference of the amplitudes, synthesized grain beyond the lost grain counting four times;
+  // among the scaling factors that leave every band within its tolerance (plus a small share of all the lost grain's
+  // power). The synthesized power is capped as lostGrainCapScale caps it (the target's unknownGrainShare). With nothing
+  // to fit the scale is s0. largestScale: lostGrainLargestScale().
+  static LostGrainFit lostGrainFit( const LostGrainTarget& target, const LostGrainBands& bands, int bitDepth, bool chroma420,
+                                    int log2ScaleFactor, int s0, int h0, int w0, const LostGrainShape& shape, int largestScale );
+  // The largest scaling factor the fit of the frequency model may give at a log2 scale factor: above the largest one
+  // signalled (127) as far as a lower log2 scale factor can signal it. lostGrainSignalledScales then brings the scaling
+  // factors of all components of a film grain SEI into the signalled range: it halves them as often as needed and
+  // returns the number of halvings, by which the caller lowers the SEI's log2 scale factor.
+  static int lostGrainLargestScale( int log2ScaleFactor );
+  static int lostGrainSignalledScales( int log2ScaleFactor, SeiFgc::CompModel compModel[ MAX_NUM_COMP ] );
+  // The scaling factor at cut-offs (h, w) whose synthesized in-block power equals that of scale s at (h0, w0); it can be
+  // larger than any that is signalled.
   static int equalPowerScale( int s, bool chroma420, int h0, int w0, int h, int w );
   // The lost-grain fit may put back up to this many times the analyzer's grain power: the coding can lose more than that
-  // (the analyzer's scale falls toward bright areas while the lost grain does not). At 2x Top Gun's mid-bright band
-  // (8-bit 97-128) got back 0.68-0.76 of its lost fine grain and 0.52-0.56 of its medium grain, at 4x 0.93-0.94 and
-  // 0.71-0.72; the overshoot-weighted cost still holds the fit where it is not bound.
+  // (the analyzer's scale falls toward bright areas while the lost grain does not). It also bounds grain fitted to
+  // texture the coding smoothed away, which the lost grain cannot be told from where the grain the tiles hold is not
+  // known (TileGrain::unknownShare). Where it is known, it bounds the lost grain already, texture and all, so the cap is
+  // divided by the unknown share: it moves with the tiles each has, as the grain does (tileGrain), where a count of
+  // tiles that switched it would make the grain step, and where all of it is known there is none. It only held the
+  // grain low there: on The Beekeeper's studio logo (extreme coarse colour grain, 4K HDR, QP 32) it held the luma levels
+  // 320-575 at 0.66-1.01 of the lost amplitude at periods of 25 to 3.125 samples, against 0.91-1.11 without it.
   static constexpr double LOST_GRAIN_CAP_POWER = 4.0;
-  // The largest scaling factor the fit may give at cut-offs (h, w): LOST_GRAIN_CAP_POWER times the power of the analyzer's
-  // scale s0 at (h0, w0), at most 127 (the largest scaling factor the analyzer signals).
-  static int lostGrainCapScale( int s0, bool chroma420, int h0, int w0, int h, int w );
+  // The largest scaling factor the fit may give at cut-offs (h, w): LOST_GRAIN_CAP_POWER over unknownShare (0: no cap)
+  // times the power of the analyzer's scale s0 at (h0, w0), at most largestScale (lostGrainLargestScale()).
+  static int lostGrainCapScale( int s0, bool chroma420, int h0, int w0, int h, int w, int largestScale, double unknownShare );
 
   // The grain the synthesis makes with a filter of the auto-regressive model (--fga 3): its standard deviation per unit
-  // of the scaling factor, and its power in a 16x16 block per unit of grain variance in each u + v frequency group and
-  // direction of the lost-grain fit.
+  // of the scaling factor, the shares of its variance in each band and direction of the lost-grain fit, and those of
+  // white noise (the error of rounding the grain to whole sample values).
   struct ArGrain
   {
     double stddevPerScale = 0.0;
-    double bandPower[ LostGrainPower::GROUPS ][ LostGrainPower::DIRECTIONS ] = {};
+    double bandPower [ LostGrainPower::BANDS ][ LostGrainPower::DIRECTIONS ] = {};
+    double whitePower[ LostGrainPower::BANDS ][ LostGrainPower::DIRECTIONS ] = {};
   };
   // modelValues: an intensity interval's signalled model values (scaling factor, a1, 0, a3, r, a5; the filter is the same
   // in all intervals of a component).
   static ArGrain arGrain( const std::vector<int>& modelValues, int log2ScaleFactor, int bitDepth, bool luma );
-  // The scaling factor (0 to twice s0, the analyzer's: LOST_GRAIN_CAP_POWER in power) whose synthesized grain, rounded
-  // to whole sample values as the synthesis rounds it, added to the reconstruction, best matches the original's power
-  // per frequency group and direction (the cost of lostGrainFit), among those that leave no group from u + v = 3 more
-  // than 1.1 times above the original in amplitude. Returns the cost, -1: nothing to fit.
-  static double lostGrainFitAr( const LostGrainPower& power, const ArGrain& grain, int s0, int& scale );
-  // The largest scaling factor that fit may give: LOST_GRAIN_CAP_POWER times the power of the analyzer's s0.
-  static int lostGrainCapScaleAr( int s0 );
+  // The scaling factor (0 to lostGrainCapScaleAr, s0 the analyzer's) whose synthesized grain, rounded
+  // to whole sample values as the synthesis rounds it, is closest to the lost grain: lostGrainFit's cost and tolerances,
+  // by LostGrainBands::allBandsWeight. Returns the cost, -1: nothing to fit.
+  static double lostGrainFitAr( const LostGrainPower& power, const LostGrainBands& bands, const ArGrain& grain, int s0, int& scale );
+  // The largest scaling factor that fit may give: LOST_GRAIN_CAP_POWER over unknownShare (0: no cap) times the power of
+  // the analyzer's s0, as lostGrainCapScale.
+  static int lostGrainCapScaleAr( int s0, double unknownShare );
 
   // A plane of samples with its own storage; the analysis works on whole planes.
   struct Plane
@@ -344,6 +437,12 @@ private:
   void limitCutoff           ( ComponentID compId, int avgH, int avgV );
   void limitCutoffConsecutive( ComponentID compId );
   int  limitCutoffPairs      ( std::vector<CutoffPair>& pairs, int maxUnique ) const;
+
+  void initLostGrainShapes   ();
+
+  // The grain synthesized at every pair of cut-offs, per band of the lost-grain fit (lostGrainShape), set by init() with
+  // the improved analysis: [ chroma420 ][ h - 2 ][ w - 2 ].
+  std::vector<LostGrainShape> m_lostGrainShapes;
 
   FgaRowKernels     m_kernels;
 

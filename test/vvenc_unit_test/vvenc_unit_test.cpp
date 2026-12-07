@@ -8089,6 +8089,296 @@ static bool test_FGAnalyzerBrightLevels()
   return passed;
 }
 
+// What the coding lost per band of periods and direction (FGAnalyzer::lostGrainSpectra), where the reconstruction differs
+// from a flat original by the same pattern in every 64x64 tile: a cosine of one coefficient lands in its band and
+// direction, and the bands of white noise add up to its variance (Parseval; the bands leave out only the periods longer
+// than 50 samples, 7 of the 4095 coefficients). The margins are about eight times what the transform's integer matrix,
+// whose rows have 0.9991 to 1.0013 times the orthonormal norm, moves between the bands.
+static bool test_FGALostGrainSpectra()
+{
+  printf( "Testing the film grain analysis's lost grain per band\n" );
+  g_pelBufOP.initPelBufOps();
+  g_tCoeffOps.initTCoeffOps();   // the tiles' DCT is the transform's
+  constexpr int T = 64, SIZE = 16 * T;   // 256 whole tiles: not read in half-overlapping ones
+  constexpr int BANDS = LostGrainSpectrum::BANDS, DIRECTIONS = LostGrainSpectrum::DIRECTIONS;
+  bool passed = true;
+
+  // the power lost per tile where the reconstruction is the original less pattern ([ y * T + x ]) in every tile; the
+  // original is mid grey with a checkerboard of 0 and 1, flat but not without any roughness (such tiles are not used)
+  auto lostPerTile = [ & ]( const std::vector<int>& pattern, int bitDepth, double power[][ DIRECTIONS ] )
+  {
+    std::vector<Pel> org( SIZE * SIZE ), rec( SIZE * SIZE );
+    for( int y = 0; y < SIZE; y++ )
+    {
+      for( int x = 0; x < SIZE; x++ )
+      {
+        org[ y * SIZE + x ] = Pel( ( 1 << ( bitDepth - 1 ) ) + ( ( x + y ) & 1 ) );
+        rec[ y * SIZE + x ] = Pel( org[ y * SIZE + x ] - pattern[ ( y % T ) * T + x % T ] );
+      }
+    }
+    std::vector<LostGrainSpectrum> spectra;
+    FGAnalyzer().lostGrainSpectra( CPelBuf( org.data(), SIZE, SIZE, SIZE ), CPelBuf( rec.data(), SIZE, SIZE, SIZE ),
+                                   CPelBuf(), CPelBuf(), bitDepth, true, false, spectra );
+    const bool oneMean = spectra.size() == 1 && spectra[ 0 ].quarterTiles > 0;
+    for( int b = 0; b < BANDS; b++ )
+    {
+      for( int d = 0; d < DIRECTIONS; d++ )
+      {
+        power[ b ][ d ] = oneMean ? spectra[ 0 ].lost[ b ][ d ] * 4 / spectra[ 0 ].quarterTiles : 0.0;
+      }
+    }
+    return oneMean;
+  };
+
+  // a cosine along x at coefficient u = 8 (period 16 samples: the band 25-12.5) and along y at v = 20 (period 6.4: the
+  // band 12.5-6.25), each holding amplitude^2 / 2 per sample
+  struct Cosine
+  {
+    int u, v, band, direction;
+  };
+  for( const Cosine& c : { Cosine{ 8, 0, 1, 0 }, Cosine{ 0, 20, 2, 1 } } )
+  {
+    constexpr double AMPLITUDE = 100.0;
+    std::vector<int> pattern( T * T );
+    for( int y = 0; y < T; y++ )
+    {
+      for( int x = 0; x < T; x++ )
+      {
+        pattern[ y * T + x ] = (int) std::lround( AMPLITUDE * std::cos( FGA_PI * ( c.u * ( 2 * x + 1 ) + c.v * ( 2 * y + 1 ) ) / ( 2 * T ) ) );
+      }
+    }
+    double power[ BANDS ][ DIRECTIONS ];
+    passed = compare_value( "cosine's tiles found", true, lostPerTile( pattern, 10, power ) ) && passed;
+    const double expected  = AMPLITUDE * AMPLITUDE / 2;
+    double       elsewhere = 0.0;
+    for( int b = 0; b < BANDS; b++ )
+    {
+      for( int d = 0; d < DIRECTIONS; d++ )
+      {
+        elsewhere += b == c.band && d == c.direction ? 0.0 : power[ b ][ d ];
+      }
+    }
+    passed = compare_value( "cosine's power in its band", true, std::fabs( power[ c.band ][ c.direction ] - expected ) < 0.01 * expected ) && passed;
+    passed = compare_value( "cosine's power in other bands", true, elsewhere < 0.01 * expected ) && passed;
+  }
+
+  std::mt19937 rng( 11 );
+  for( const int bitDepth : { 8, 10 } )
+  {
+    const int range = 40 << ( bitDepth - 8 );
+    std::uniform_int_distribution<int> noise( -range, range );
+    std::vector<int> pattern( T * T );
+    double sum = 0.0, squares = 0.0;
+    for( int& p : pattern )
+    {
+      p        = noise( rng );
+      sum     += p;
+      squares += double( p ) * p;
+    }
+    const double variance = squares / ( T * T ) - ( sum / ( T * T ) ) * ( sum / ( T * T ) );
+    double power[ BANDS ][ DIRECTIONS ];
+    passed = compare_value( "white noise's tiles found", true, lostPerTile( pattern, bitDepth, power ) ) && passed;
+    double total = 0.0;
+    for( int b = 0; b < BANDS; b++ )
+    {
+      total += power[ b ][ 0 ] + power[ b ][ 1 ];
+    }
+    passed = compare_value( "white noise's bands add up to its variance", true, std::fabs( total - variance ) < 0.01 * variance ) && passed;
+    passed = compare_value( "white noise's finest band alike in both directions", true,
+                            std::fabs( power[ BANDS - 1 ][ 0 ] - power[ BANDS - 1 ][ 1 ] ) < 0.05 * power[ BANDS - 1 ][ 0 ] ) && passed;
+  }
+  return passed;
+}
+
+// The display luminance of the lost-grain fit's weights (FGAnalyzer::displayLuminance): PQ (SMPTE ST 2084) gives 100,
+// 1000 and 10000 cd/m2 at the code values 0.508, 0.752 and 1, HLG 203 cd/m2 at 0.75 (ITU-R BT.2408), gamma 2.4 100 cd/m2
+// at white; in limited range 8-bit 128 / 181 / 235 are about those code values, in full range white is 255.
+static bool test_FGADisplayLuminance()
+{
+  printf( "Testing the film grain analysis's display luminance\n" );
+  using F = FGAnalyzer;
+  bool passed = true;
+  passed = compare_value( "PQ white", true, std::fabs( F::displayLuminance( 235, F::DISPLAY_PQ, false ) - 10000.0 ) < 1e-6 * 10000.0 ) && passed;
+  passed = compare_value( "PQ 100 cd/m2", true, F::displayLuminance( 127, F::DISPLAY_PQ, false ) < 100.0 && F::displayLuminance( 128, F::DISPLAY_PQ, false ) > 100.0 ) && passed;
+  passed = compare_value( "PQ 1000 cd/m2", true, F::displayLuminance( 180, F::DISPLAY_PQ, false ) < 1000.0 && F::displayLuminance( 181, F::DISPLAY_PQ, false ) > 1000.0 ) && passed;
+  passed = compare_value( "HLG 203 cd/m2", true, F::displayLuminance( 180, F::DISPLAY_HLG, false ) < 203.0 && F::displayLuminance( 181, F::DISPLAY_HLG, false ) > 203.0 ) && passed;
+  passed = compare_value( "gamma white", true, std::fabs( F::displayLuminance( 235, F::DISPLAY_GAMMA, false ) - 100.0 ) < 1e-9 ) && passed;
+  passed = compare_value( "gamma white, full range", true, std::fabs( F::displayLuminance( 255, F::DISPLAY_GAMMA, true ) - 100.0 ) < 1e-9 ) && passed;
+  passed = compare_value( "235 below white in full range", true, F::displayLuminance( 235, F::DISPLAY_GAMMA, true ) < 90.0 ) && passed;
+  passed = compare_value( "black at the floor", true, F::displayLuminance( 16, F::DISPLAY_GAMMA, false ) == 0.1 ) && passed;
+  return passed;
+}
+
+// The lost-grain fit of the frequency model (FGAnalyzer::lostGrainFit): grain lost exactly as the synthesis makes it at
+// scaling factor k is fitted with k, and nothing lost with 0. The fit of the auto-regressive model sees the grain of a
+// filter without taps (FGAnalyzer::arGrain) as white noise.
+static bool test_FGALostGrainFit()
+{
+  printf( "Testing the film grain analysis's lost-grain fit\n" );
+  constexpr int BANDS = LostGrainSpectrum::BANDS, DIRECTIONS = LostGrainSpectrum::DIRECTIONS;
+  constexpr int W = 64, H = 64, BIT_DEPTH = 10, LOG2_SCALE_FACTOR = 6, CUTOFF = 8, K = 40;
+  const int  bitDepths [ MAX_NUM_CH ]   = { BIT_DEPTH, BIT_DEPTH };
+  const bool doAnalysis[ MAX_NUM_COMP ] = { true, false, false };
+  FGAnalyzer analyzer;
+  analyzer.init( W, H, CHROMA_400, bitDepths, doAnalysis, true );   // sets the shapes of the synthesized grain
+  const FGAnalyzer::LostGrainShape& shape = analyzer.lostGrainShape( false, CUTOFF, CUTOFF );
+  const FGAnalyzer::LostGrainBands  bands = FGAnalyzer::lostGrainBands( false, 1920, 1080, 100.0 );
+  const int largestScale = FGAnalyzer::lostGrainLargestScale( LOG2_SCALE_FACTOR );
+  bool passed = true;
+
+  FGAnalyzer::LostGrainPower power;
+  power.quarterTiles = 400;
+  const double sigma = K * shape.patternStddev / double( 1 << ( LOG2_SCALE_FACTOR + 14 - BIT_DEPTH ) );
+  for( int b = 0; b < BANDS; b++ )
+  {
+    for( int d = 0; d < DIRECTIONS; d++ )
+    {
+      power.lost[ b ][ d ] = sigma * sigma * shape.power[ b ][ d ];
+    }
+  }
+  FGAnalyzer::LostGrainFit fit = FGAnalyzer::lostGrainFit( FGAnalyzer::lostGrainTarget( power, bands ), bands, BIT_DEPTH, false,
+                                                           LOG2_SCALE_FACTOR, K, CUTOFF, CUTOFF, shape, largestScale );
+  passed = compare_value( "grain lost as synthesized at k is fitted with k", K, fit.scale ) && passed;
+
+  power = FGAnalyzer::LostGrainPower();
+  power.quarterTiles = 400;
+  fit = FGAnalyzer::lostGrainFit( FGAnalyzer::lostGrainTarget( power, bands ), bands, BIT_DEPTH, false, LOG2_SCALE_FACTOR, K,
+                                  CUTOFF, CUTOFF, shape, largestScale );
+  passed = compare_value( "nothing lost is fitted with 0", 0, fit.scale ) && passed;
+
+  const FGAnalyzer::ArGrain grain = FGAnalyzer::arGrain( { K, 0, 0, 0, 0, 0 }, LOG2_SCALE_FACTOR, BIT_DEPTH, true );
+  double difference = 0.0;
+  for( int b = 0; b < BANDS; b++ )
+  {
+    for( int d = 0; d < DIRECTIONS; d++ )
+    {
+      difference = std::max( difference, std::fabs( grain.bandPower[ b ][ d ] - grain.whitePower[ b ][ d ] ) );
+    }
+  }
+  passed = compare_value( "a filter without taps makes white grain", true, difference < 1e-12 ) && passed;
+  return passed;
+}
+
+// The grain the tiles of an interval hold, which bounds the lost grain fitted (FGAnalyzer::tileGrain): known from 48
+// tiles that stand still, of the pool first, then remembered from the pictures coded before; what both lack is all the
+// coding took. So without standing tiles it is all the coding took, with 24 of the pool the mean of the two, from 48 on
+// the standing tiles' grain alone; 24 of the pool and 48 remembered give the mean of those two. The memory per 8-bit
+// tile mean (FGAnalyzer::rememberTileGrain) keeps the latest 48 standing tiles, older ones fading as new ones come. The
+// grain is at most that of the least grainy of the pool's pictures, whose missing standing tiles count as the pool's.
+static bool test_FGATileGrain()
+{
+  printf( "Testing the film grain analysis's grain of the tiles\n" );
+  constexpr int BANDS = LostGrainSpectrum::BANDS, DIRECTIONS = LostGrainSpectrum::DIRECTIONS;
+  constexpr double LOST = 3.0, STANDING = 1.0, REMEMBERED = 2.0;   // per tile, in every band and direction
+  constexpr int MEAN = 100;
+  bool passed = true;
+
+  // a picture's spectrum at the 8-bit mean MEAN with tiles that stand still, of grain ofTile (lostGrainSpectra's sums:
+  // a whole tile counts once, and four quarters)
+  auto standing = [ & ]( int tiles, double ofTile )
+  {
+    LostGrainSpectrum s;
+    s.mean8                = MEAN;
+    s.quarterTiles         = 4 * tiles;
+    s.temporalQuarterTiles = 4 * tiles;
+    for( int b = 0; b < BANDS; b++ )
+    {
+      for( int d = 0; d < DIRECTIONS; d++ )
+      {
+        s.lost    [ b ][ d ] = LOST * tiles;
+        s.temporal[ b ][ d ] = ofTile * tiles;
+      }
+    }
+    return s;
+  };
+  // the grain of a pool of 100 tiles that lost LOST, standingTiles of them of grain STANDING, with the pictures coded
+  // before as remembered at MEAN (none: empty) and the pool's pictures' spectra ofPictures; -1: not alike in every band
+  // and direction
+  auto grainOf = [ & ]( int standingTiles, const std::vector<LostGrainSpectrum>& remembered, double& unknownShare,
+                        const std::vector<LostGrainSpectrum>& ofPictures )
+  {
+    FGAnalyzer::LostGrainPower pooled;
+    pooled.quarterTiles         = 4 * 100;
+    pooled.temporalQuarterTiles = 4 * standingTiles;
+    for( int b = 0; b < BANDS; b++ )
+    {
+      for( int d = 0; d < DIRECTIONS; d++ )
+      {
+        pooled.lost    [ b ][ d ] = LOST;
+        pooled.temporal[ b ][ d ] = STANDING;
+      }
+    }
+    const LostGrainSpectrum     earlier = remembered.empty() ? LostGrainSpectrum() : remembered[ MEAN ];
+    const FGAnalyzer::TileGrain grain   = FGAnalyzer::tileGrain( pooled, earlier, ofPictures );
+    unknownShare = grain.unknownShare;
+    double most = 0.0, least = 1e9;
+    for( int b = 0; b < BANDS; b++ )
+    {
+      for( int d = 0; d < DIRECTIONS; d++ )
+      {
+        most  = std::max( most,  grain.power[ b ][ d ] );
+        least = std::min( least, grain.power[ b ][ d ] );
+      }
+    }
+    return most - least < 1e-12 ? most : -1.0;
+  };
+  auto alike = []( double a, double b ) { return std::fabs( a - b ) < 1e-12; };
+  const std::vector<LostGrainSpectrum> none;
+  double share;
+  double grain = grainOf( 0, none, share, none );
+  passed = compare_value( "no standing tiles: all the coding took", true, alike( grain, LOST ) && share == 1.0 ) && passed;
+  grain = grainOf( 24, none, share, none );
+  passed = compare_value( "24 standing tiles: half each", true, alike( grain, 0.5 * ( LOST + STANDING ) ) && share == 0.5 ) && passed;
+  grain = grainOf( 60, none, share, none );
+  passed = compare_value( "60 standing tiles: their grain", true, alike( grain, STANDING ) && share == 0.0 ) && passed;
+  std::vector<LostGrainSpectrum> remembered;
+  FGAnalyzer::rememberTileGrain( { standing( 48, REMEMBERED ) }, remembered );
+  grain = grainOf( 24, remembered, share, none );
+  passed = compare_value( "24 standing, 48 remembered: half each", true, alike( grain, 0.5 * ( STANDING + REMEMBERED ) ) && share == 0.0 ) && passed;
+
+  // two pictures of 30 standing tiles, of grain 1 and then 3, beside a mean without standing tiles: the first is kept
+  // whole (30 of 48 tiles known, the rest all the coding took), the second fills the memory, each picture's share alike
+  std::vector<LostGrainSpectrum> memory;
+  for( const double ofPicture : { 1.0, 3.0 } )
+  {
+    LostGrainSpectrum dark = standing( 30, 0.0 );
+    dark.mean8                = MEAN - 40;
+    dark.temporalQuarterTiles = 0;
+    FGAnalyzer::rememberTileGrain( { dark, standing( 30, ofPicture ) }, memory );
+    if( ofPicture == 1.0 )
+    {
+      grain = grainOf( 0, memory, share, none );
+      passed = compare_value( "a picture below the memory's size is kept whole", true,
+                              alike( grain, ( 30 * 1.0 + 18 * LOST ) / 48 ) && alike( share, 18.0 / 48 ) ) && passed;
+    }
+  }
+  passed = compare_value( "the memory per tile mean", 256, (int) memory.size() ) && passed;
+  grain = grainOf( 0, memory, share, none );
+  passed = compare_value( "older tiles fade with new ones", true, alike( grain, 2.0 ) && share == 0.0 ) && passed;
+  passed = compare_value( "a mean without standing tiles is not remembered", 0, memory[ MEAN - 40 ].temporalQuarterTiles ) && passed;
+
+  // the pool's pictures: one of half the pool's grain at periods of 12.5 samples or less (and more at longer periods,
+  // which do not count) beside a grainier one bounds the grain to its share, with a small slack, in every band; one
+  // with 6 standing tiles of that grain barely moves it; a grainier one alone leaves the pool's
+  LostGrainSpectrum lessGrain = standing( 48, 0.5 );
+  for( int b = 0; b < 2; b++ )
+  {
+    for( int d = 0; d < DIRECTIONS; d++ )
+    {
+      lessGrain.temporal[ b ][ d ] = 4.0 * 48;
+    }
+  }
+  grain = grainOf( 60, none, share, { standing( 48, 2.0 ), lessGrain } );
+  passed = compare_value( "the least grainy picture bounds the grain", true,
+                          grain >= 0.5 && grain <= 0.5 * 1.05 * 1.05 + 1e-12 && share == 0.0 ) && passed;
+  grain = grainOf( 60, none, share, { standing( 6, 0.5 ) } );
+  passed = compare_value( "a picture with few standing tiles barely moves it", true,
+                          grain >= ( 24 * 0.5 + 168 ) / 192 && grain <= STANDING ) && passed;
+  grain = grainOf( 60, none, share, { standing( 48, 2.0 ) } );
+  passed = compare_value( "a grainier picture leaves the pool's grain", true, alike( grain, STANDING ) ) && passed;
+  return passed;
+}
+
 #if ENABLE_SIMD_OPT_QUANT
 static bool check_needRdoq( Quant* ref, Quant* opt, unsigned num_cases )
 {
@@ -9259,6 +9549,10 @@ static const UnitTestEntry test_suites[] = {
     { "CuTree", test_CuTree },
 #endif
     { "FGAnalyzerBrightLevels", test_FGAnalyzerBrightLevels },
+    { "FGALostGrainSpectra", test_FGALostGrainSpectra },
+    { "FGADisplayLuminance", test_FGADisplayLuminance },
+    { "FGALostGrainFit", test_FGALostGrainFit },
+    { "FGATileGrain", test_FGATileGrain },
     { "CuTreeRefs", test_CuTreeRefs },
     { "ThreadPool", test_ThreadPool },
     { "RefreshMarking", test_RefreshMarking },
