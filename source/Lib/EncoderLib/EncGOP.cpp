@@ -167,6 +167,12 @@ EncGOP::~EncGOP()
   m_freePicEncoderList.clear();
   m_threadPool = nullptr;
 
+  for( auto& lateSei : m_fgcLateSeis )   // written for an access unit that was not held any more
+  {
+    delete lateSei.second;
+  }
+  m_fgcLateSeis.clear();
+
   // cleanup parameter sets
   m_spsMap.clearMap();
   m_ppsMap.clearMap();
@@ -3018,16 +3024,23 @@ SeiFgc EncGOP::xFilmGrainSei( const FilmGrainParam& param, ChromaFormat chromaFo
 // layer video sequence (the leading pictures of an IDR, of which the first in output order is not known in coding
 // order). Decoding from a CRA, vvdec skips its RASL pictures but applies their messages to the next decoded picture, so
 // the first picture after RASL pictures with a message gets one as well.
+// Some decoders (FFmpeg) instead apply a message to the pictures that follow it in decoding order, RASL pictures
+// included, so a picture also needs it when the access unit written before it has other parameters. A picture without
+// a message then has the parameters of the last message decoded as well as of the picture before it in output order,
+// which both kinds of decoder give it.
 // The parameters of the picture before are those of its parameter set, also when it isn't written yet. With the
 // lost-grain fit (scaled, --fga 2 and 3) a picture's message becomes the fitted one of its set (xLostGrainSei), or its
 // own fit where the message is required after a scene cut, before its shot's first fit; a picture written before its
 // set's first picture in output order, with no message required, has the set's characteristics, as the picture before.
+// Where such a deferred picture needs the message for a decoding-order decoder, it gets it late: once its set is fitted
+// (xFreezeLostGrainFit, insertLateFilmGrainSeis).
 bool EncGOP::xFilmGrainSeiNeeded( const Slice& slice, SeiFgc& sei, ChromaFormat chromaFormat, bool scaled )
 {
   if( slice.isIDRorBLA() )
   {
     m_fgcWritten.clear();   // a new coded layer video sequence, where no earlier message persists
     m_fgcDeferred.clear();
+    m_fgcLate.clear();
   }
   const bool rasl         = slice.nalUnitType == VVENC_NAL_UNIT_CODED_SLICE_RASL;
   const bool randomAccess = slice.isIRAP() || slice.picHeader->gdrPic;
@@ -3063,6 +3076,23 @@ bool EncGOP::xFilmGrainSeiNeeded( const Slice& slice, SeiFgc& sei, ChromaFormat 
 #endif
     changed = !sameFilmGrainCharacteristics( beforeSei, sei );
   }
+  // Decoding order: the access unit written before this one has other characteristics, or ones not known yet (a
+  // deferred one). A deferred access unit gets its message late, unless the one before it is a deferred one of its set.
+  // The first picture after RASL pictures with a late message gets one too, as after RASL pictures with a message
+  // (afterRasl), but without becoming a picture that requires one, which would change the fits.
+  const auto last          = m_fgcWritten.find( m_fgcLastWrittenPoc );
+  const bool lastDeferred  = last != m_fgcWritten.end() && m_fgcDeferred.count( m_fgcLastWrittenPoc );
+  const bool afterRaslLate = !rasl && m_fgcRaslLatePending;
+  bool       late          = false;
+  if( deferred )
+  {
+    late = !lastDeferred || afterRaslLate
+           || &xFilmGrainParametersAt( m_fgcLastWrittenPoc ) != &xFilmGrainParametersAt( slice.poc );
+  }
+  else if( !required && !changed )
+  {
+    changed = lastDeferred || afterRaslLate || last == m_fgcWritten.end() || !sameFilmGrainCharacteristics( last->second, sei );
+  }
   const bool needed       = required || changed;
 
   // in effect for this picture: its own message, or the same characteristics as the picture before (once its set is
@@ -3071,10 +3101,17 @@ bool EncGOP::xFilmGrainSeiNeeded( const Slice& slice, SeiFgc& sei, ChromaFormat 
   if( deferred )
   {
     m_fgcDeferred.insert( slice.poc );
+    if( late )
+    {
+      m_fgcLate[ slice.poc ] = slice.TLayer;
+    }
   }
+  m_fgcLastWrittenPoc  = slice.poc;
+  m_fgcRaslLatePending = rasl && ( m_fgcRaslLatePending || late );
   while( m_fgcWritten.size() > FGC_SEI_HISTORY )
   {
     m_fgcDeferred.erase( m_fgcWritten.begin()->first );
+    m_fgcLate.erase( m_fgcWritten.begin()->first );
     m_fgcWritten.erase( m_fgcWritten.begin() );
   }
   m_fgcRaslSeiPending = rasl && ( m_fgcRaslSeiPending || needed );
@@ -3292,8 +3329,51 @@ void EncGOP::xFreezeLostGrainFit( int poc, ChromaFormat chromaFormat )
   for( auto it = m_fgcDeferred.lower_bound( set->first ); it != m_fgcDeferred.end() && ( next == m_fgcByStartPoc.end() || *it < next->first ); )
   {
     m_fgcWritten[ *it ] = param.fit;
+    const auto late = m_fgcLate.find( *it );
+    if( late != m_fgcLate.end() )
+    {
+      // its access unit is held in EncLib until insertLateFilmGrainSeis puts the message into it
+      SEIMessages messages;
+      messages.push_back( new SeiFgc( param.fit ) );
+      OutputNALUnit nalu( VVENC_NAL_UNIT_PREFIX_SEI, late->second );
+      m_seiWriter.writeSEImessages( nalu.m_Bitstream, messages, m_EncHRD, false, late->second );
+      m_fgcLateSeis.push_back( { *it, new NALUnitEBSP( nalu ) } );
+      deleteSEIs( messages );
+      m_fgcLate.erase( late );
+    }
     it = m_fgcDeferred.erase( it );
   }
+}
+
+// The access units EncLib holds back once a picture is written (the last ones written, in decoding order), so that a
+// late message (m_fgcLate) can still go into its access unit: a deferred picture's set is fitted when the set's first
+// picture in output order is written, at most GOPSize - 1 access units later (both are in the same GOP). Only with the
+// lost-grain fit in random access; the message is not counted in the picture's bits for rate control and HRD.
+size_t EncGOP::filmGrainSeiHold() const
+{
+  return xFitsLostGrain() && m_pcEncCfg->m_picReordering ? m_pcEncCfg->m_GOPSize - 1 : 0;
+}
+
+// Puts each late film grain SEI written since the last call into its held access unit, before its picture header or
+// first slice.
+void EncGOP::insertLateFilmGrainSeis( std::deque<AccessUnitList>& heldAccessUnits )
+{
+  for( auto& lateSei : m_fgcLateSeis )
+  {
+    const auto au = std::find_if( heldAccessUnits.rbegin(), heldAccessUnits.rend(),
+                                  [&]( const AccessUnitList& held ) { return (int) held.poc == lateSei.first; } );
+    CHECKD( au == heldAccessUnits.rend(), "film grain message for an access unit not held any more" );
+    if( au == heldAccessUnits.rend() )
+    {
+      delete lateSei.second;
+      continue;
+    }
+    // a prefix SEI goes before the picture header and the slices
+    const auto pos = std::find_if( au->begin(), au->end(), []( const NALUnitEBSP* nalu )
+                                   { return nalu->m_nalUnitType == VVENC_NAL_UNIT_PH || nalu->m_nalUnitType <= VVENC_NAL_UNIT_RESERVED_IRAP_VCL_11; } );
+    au->insert( pos, lateSei.second );
+  }
+  m_fgcLateSeis.clear();
 }
 
 // Fits a message to the grain the coding lost, in sei (the parameter set's): the analyzer measures the source's grain,

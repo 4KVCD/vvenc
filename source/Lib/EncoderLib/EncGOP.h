@@ -56,6 +56,8 @@ POSSIBILITY OF SUCH DAMAGE.
 #include "CommonLib/Nal.h"
 #include "EncHRD.h"
 
+#include <deque>
+#include <limits>
 #include <map>
 #include <set>
 #include <tuple>
@@ -243,15 +245,24 @@ private:
   std::set<int>             m_fgcWrittenAfterUnwritten;
   bool                      m_fgcCompSignalled[ MAX_NUM_COMP ] = { false, false, false };   ///< components present in a parameter set so far
   // The latest access units written in the current coded layer video sequence (more than two GOPs), with the film
-  // grain characteristics in effect for each, and whether a RASL picture carried a film grain SEI since the last other
-  // picture; to decide where the SEI is needed.
+  // grain characteristics in effect for each, the last of them (in coding order), and whether a RASL picture carried a
+  // film grain SEI since the last other picture; to decide where the SEI is needed.
   static constexpr size_t   FGC_SEI_HISTORY = 160;
   std::map<int, SeiFgc>     m_fgcWritten;
+  int                       m_fgcLastWrittenPoc = std::numeric_limits<int>::min();
   bool                      m_fgcRaslSeiPending = false;
   // Access units written before the first picture of their parameter set in output order, whose film grain
   // characteristics are those of the set's lost-grain fit, not fitted yet (xLostGrainSei): their m_fgcWritten entries
   // are filled when it is.
   std::set<int>             m_fgcDeferred;
+  // Decoders that apply a film grain SEI in decoding order (FFmpeg) need it in an access unit whose characteristics
+  // differ from those of the access unit written before it. Where that access unit is a deferred one, the SEI is added
+  // to it once its set is fitted, in the same GOP (a late SEI; EncLib holds the written access units back meanwhile,
+  // filmGrainSeiHold): the deferred access units that get one, with their temporal layers; the late SEIs not added yet,
+  // by POC (insertLateFilmGrainSeis); and whether a RASL picture got a late SEI since the last other picture.
+  std::map<int, int>        m_fgcLate;
+  std::vector<std::pair<int, NALUnitEBSP*>> m_fgcLateSeis;
+  bool                      m_fgcRaslLatePending = false;
   // The film grain SEI fitted to the grain the coding lost (--fga 2 and 3, xLostGrainSei). Per temporal layer, the
   // spectra of its latest written picture (FGAnalyzer::lostGrainSpectra) with the shot of its parameter set, and the
   // layer's pictures per GOP, its weight in the pool of a fit.
@@ -297,6 +308,8 @@ public:
   void init               ( const VVEncCfg& encCfg, const GOPCfg* gopCfg, RateCtrl& rateCtrl, NoMallocThreadPool* threadPool, bool isPreAnalysis );
   void printOutSummary    ( const bool printMSEBasedSNR, const bool printSequenceMSE, const bool printHexPsnr );
   void getParameterSets   ( AccessUnitList& accessUnit );
+  size_t filmGrainSeiHold ( ) const;
+  void insertLateFilmGrainSeis( std::deque<AccessUnitList>& heldAccessUnits );
 
 protected:
   virtual void initPicture    ( Picture* pic );
