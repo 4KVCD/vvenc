@@ -71,6 +71,7 @@ void EncPicture::init( const VVEncCfg& encCfg,
                        RateCtrl& rateCtrl,
                        NoMallocThreadPool* threadPool,
                        ThreadRsrcPool& threadRsrc,
+                       QmTableStore& qmTableStore,
                        std::function<void( Picture& )> apsReady )
 {
   m_pcEncCfg = &encCfg;
@@ -78,7 +79,7 @@ void EncPicture::init( const VVEncCfg& encCfg,
   if( encCfg.m_alf || encCfg.m_ccalf )
     m_ALF       .init( encCfg, pps, m_CABACEstimator, m_CtxCache, threadPool );
 
-  m_SliceEncoder.init( encCfg, sps, pps, globalCtuQpVector, m_LoopFilter, m_ALF, rateCtrl, threadPool, threadRsrc, &m_ctuTasksDoneCounter );
+  m_SliceEncoder.init( encCfg, sps, pps, globalCtuQpVector, m_LoopFilter, m_ALF, rateCtrl, threadPool, threadRsrc, qmTableStore, &m_ctuTasksDoneCounter );
   m_pcRateCtrl = &rateCtrl;
 
   // With IFP, the pictures that predict their ALF APSs from this one need its APSs, which are final once the ALF and
@@ -160,7 +161,6 @@ void EncPicture::finalizeReference( Picture& pic )
     xCopyApsToGlobal( pic );
   }
   m_apsCopiedEarly = false;
-  m_SliceEncoder.measurePsyLostShare( pic );   // after the in-loop filters, before a picture referencing this one starts
 }
 
 // The serial rest of the picture's encoding, which the pictures referencing it do not read.
@@ -169,15 +169,15 @@ void EncPicture::finalizePicture( Picture& pic )
   PROFILER_SCOPE_TOP_LEVEL_EXT( 1, g_timeProfiler, P_TOP_LEVEL, pic.cs );
   const Slice* slice = pic.slices[0];
 
-  // psy-rd's tables of the source are read by the picture's CTU tasks only: give their memory back now (about 23 MB for
-  // a 4K picture) rather than keep it for as long as the picture stays in the encoder as a reference
-  for( auto& table : pic.psyOrgEnergy )
+  // the AC bias's tables of the source are read by the picture's CTU tasks only: give their memory back now (about
+  // 1.5 MB for a 1080p picture) rather than keep it for as long as the picture stays in the encoder as a reference
+  for( auto& compTables : pic.orgAcEnergy )
   {
-    std::vector<int32_t>().swap( table );
+    for( auto& table : compTables )
+    {
+      std::vector<int32_t>().swap( table );
+    }
   }
-  std::vector<int32_t>().swap( pic.psyOrgGroups );
-  std::vector<int32_t>().swap( pic.psyOrgGroups4x4 );
-  std::vector<uint8_t>().swap( pic.psyEdgeGate );
 
   // write picture
   DTRACE_UPDATE( g_trace_ctx, std::make_pair( "bsfinal", 1 ) );

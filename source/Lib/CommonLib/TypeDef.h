@@ -365,8 +365,6 @@ enum DFunc : uint8_t
 
   DF_HAD_2SAD        = 24,            //tbd th remove
 
-  DF_SAD_WITH_MASK   = 25,
-  
   DF_HAD_fast        = 26,            ///< general size Hadamard
   DF_HAD2_fast       = DF_HAD_fast+1,      ///<   2xM fast HAD
   DF_HAD4_fast       = DF_HAD_fast+2,      ///<   4xM fast HAD
@@ -648,6 +646,13 @@ private:
 #define CHECKD(c,x)
 #endif // _DEBUG
 
+// Extra consistency checks of speed-ups: most of them run the slower code path a speed-up replaces as well (a whole
+// solve, the full trellis, the sub-block loop, a new prediction for a cache hit, ...) and compare the results, so they
+// make encodes much slower. Off by default; they work in any build (-DDEBUG_EXTRA_CHECKS=1), not only in debug builds.
+#ifndef DEBUG_EXTRA_CHECKS
+#define DEBUG_EXTRA_CHECKS 0
+#endif
+
 // ---------------------------------------------------------------------------
 // static vector
 // ---------------------------------------------------------------------------
@@ -882,6 +887,7 @@ typedef struct GOPEntry : vvencGOPEntry
   bool      m_skipFirstPass;
   SceneType m_scType;
   int       m_vtl;
+  int       m_cutState;         // adaptive intra refresh: a scene cut consumed at this picture, 0 none, 1 it starts a GOP, 2 it starts an intra period
 
   void setDefaultGOPEntry()
   {
@@ -900,6 +906,7 @@ typedef struct GOPEntry : vvencGOPEntry
     m_skipFirstPass    = false;
     m_scType           = SCT_NONE;
     m_vtl              = 0;
+    m_cutState         = 0;
   }
 
   void copyFromGopCfg( const vvencGOPEntry& cfgEntry )

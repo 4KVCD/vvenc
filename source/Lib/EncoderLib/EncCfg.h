@@ -46,6 +46,7 @@ POSSIBILITY OF SUCH DAMAGE.
 #pragma once
 
 #include "vvenc/vvencCfg.h"
+#include "CommonLib/PsyTune.h"
 
 #define VVENC_MAX_NUM_INTENSITIES             256
 #define VVENC_VERY_LOW_QP                     16   // below it the source's own detail survives quantisation
@@ -78,14 +79,24 @@ struct VVEncCfg : public vvenc_config
 
   VVEncCfg& operator= ( const vvenc_config& extern_cfg );
 
-  // m_QP is the coding QP (getCodingQp), which differs from the configured QP with CuTreePicStrength;
-  // vvenc_get_config still returns the configured one
+  // m_QP is the coding QP (getCodingQp), which differs from the configured QP with CuTreePicStrength; it is the base
+  // of the slice QPs. The QP-dependent defaults and rate-regime decisions (MCTF, QPA, fast mode decisions) keep
+  // reading the configured QP (m_configuredQP), the operating point. vvenc_get_config returns the configured QP.
 
   // Both kinds of block importance mapping deliver per-CTU QP offsets through PicShared::m_ctuBimQpOffset and a
   // picture offset through m_picAuxQpOffset. BIM 2 takes both from MCTF; CU-tree (BIM 1) takes the picture offset from
   // MCTF (with CuTreePicStrength from its own look-ahead too) and the CTU offsets from its own look-ahead.
   bool hasBlockQpOffsets() const { return m_blockImportanceMapping > 0; }
   bool useCuTree()         const { return m_blockImportanceMapping == 1; }
+  // The tune's TPL: the picture QPs and block QP offsets of the forks' TPL rules, from the CU tree's dependency model
+  // (BIM 1) in place of its own QP offsets and of the QP cascade. At constant QP and in two-pass rate control, whose QP
+  // is the level of the pictures nothing depends on with the picture offset added after it
+  // (EncSlice::xGetCuTreePicQpOffset). The configuration checks keep every other source of block QPs off (QPA,
+  // LumaLevelToDeltaQP, CuTreePicStrength, one-pass rate control).
+  bool useTplQps()         const { return m_psyTune.tpl; }
+  // the variance boost and the TPL set the QP of every 64x64 block
+  bool useTuneBlockQps()   const { return m_psyTune.usesBlockQps(); }
+  bool useVarianceBoost()  const { return m_psyTune.varBoost > 0; }
 
   bool      m_stageParallelProc;
   bool      m_salienceBasedOpt;
@@ -110,10 +121,7 @@ struct VVEncCfg : public vvenc_config
   int       m_configuredQP;     // the QP as configured; m_QP is the coding QP (getCodingQp)
   double    m_QPFraction;       // m_QPFraction in QP units (0 <= value < 1)
   double    m_fgaStrength;      // Film grain strength as the fraction of the analysed strength (0 <= value <  4)
-  double    m_psyRdStrength;    // psy-rd's strength in the RD cost, decoded from the multiplier m_psyRdStrengthVal (0: off)
-  double    psyRdStrength( double pictureScale ) const;   // the same for a picture whose strength is scaled (EncSlice::getPsyRdStrength)
-  double    psyRdoqStrength( double pictureScale ) const;   // psy-rdoq's (EncSlice::getPsyRdoqStrength)
-  double    m_psyRdoqStrength;  // psy-rdoq's strength in DepQuant, decoded from the multiplier m_psyRdoqStrengthVal (0: off)
+  PsyTuneCfg m_psyTune;         // the rules of the tune (m_tune) and of its options (PsyTuneCfg::fromConfig)
 
 
 private:
@@ -125,7 +133,8 @@ private:
 // referenced pictures' QPs. Without a correction the same QP would code about 8 QP finer, at several times the rate, so
 // the coding QP adds round( 3 + 2 * strength ) (7 at strength 2, where it was measured), which keeps the mean rate
 // at a given QP within about x0.8 to x1.2 of master's (15 clips, QP 22 to 37), like the CRF offset x264 and x265
-// apply for MB-tree (mbtree_offset). Every QP-dependent default and tool uses the coding QP.
+// apply for MB-tree (mbtree_offset). Only the slice QPs (and the CU tree's analysis and rate control, which model them)
+// build on the coding QP; QP-dependent defaults and rate-regime decisions stay at the configured QP.
 int getCodingQp( const vvenc_config& c );
 // The pictures MCTF filters and how strongly, for a QP. Rate control filters one level more at the same QP.
 void initMCTFStrengths( vvencMCTF& mctf, int GOPSize, int QP, int QPFractionVal, bool rateControl );

@@ -78,7 +78,8 @@ class GOPCfg
       bool intra;   // the cut picture starts a new intra period (else it only starts a GOP)
     };
     std::vector<SceneCut>        m_cuts;
-    std::vector<vvencGOPEntry>   m_cfgGopList;         // the configured GOP, to build shortened GOP lists at run time
+    bool                         m_periodCutShaped = false; // a cut shortened a GOP or moved the refresh in this intra period
+    std::vector<vvencGOPEntry>   m_cfgGopList;        // the configured GOP, to build shortened GOP lists at run time
     int                          m_maxRefOffset = 0;   // position in the period from which on all full-size lists are alike
     // shortened GOP lists by size, previous full GOP list and position in the intra period, built on first use
     std::map<std::tuple<int, const GOPEntryList*, int>, GOPEntryList> m_cutGopLists;
@@ -114,6 +115,13 @@ class GOPCfg
     int  m_fgaMaxTempDepth;
 
   public:
+    // Whether EncGOP::xGetNalUnitType codes a picture as an IDR. POC 0 with POC0IDR is one. Every other IRAP (a start of an
+    // intra period) is one, except under the refresh types CRA and CRA_CRE: there with POC0IDR none is, and without it
+    // only the first ones are (the first intra picture is coded as an IDR, and the IRAPs after it until an IDR with a POC
+    // above 0 has been coded). Call it in POC order (IRAP pictures are coded in POC order); idrAbove0 carries that state
+    // from one call to the next.
+    static bool isCodedAsIdr( bool isIrap, int poc, bool cra, bool poc0idr, bool& idrAbove0 );
+
     GOPCfg( MsgLog& _m )
       : msg               ( _m )
       , m_gopList         ( nullptr )
@@ -150,6 +158,8 @@ class GOPCfg
     void startIntraPeriod( GOPEntry& gopEntry );
     void fixStartOfLastGop( GOPEntry& gopEntry );
     void addCut( int poc, bool intra );
+    void revokeCuts( int fromPoc, int toPoc );
+    bool cutsRevocable( int fromPoc, int toPoc ) const;
     void checkCutGopLists() const;
     bool nextStartsGop() const { return m_numTillGop == 0; }
     void getDefaultRPLLists( RPLList& rpl0, RPLList& rpl1 ) const;
@@ -191,6 +201,7 @@ class GOPCfg
     void xAdjustNoLPcodingOrder( GOPEntry& gopEntry, const int orgGopId ) const;
     GOPEntryList* xGopListOfSize( int gopSize, const GOPEntryList* prevGopList, int pocOffsetInPeriod );
     void xStartPeriodGopList ( int poc );
+    int  xPicsTillIntraCut   () const;
 };
 
 } // namespace vvenc

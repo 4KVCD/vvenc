@@ -187,7 +187,6 @@ Picture::Picture()
     , picInitialLambda    ( -1.0 )
     , picQPFraction       ( 0.0 )
     , cuTreePicQpOffset   ( 0 )
-    , lambdaQP            ( 0.0 )
     , picMemorySTA        ( -1 )
     , picVA               ()
     , isSccWeak           ( false )
@@ -260,6 +259,7 @@ void Picture::reset()
   picOutOffset         = 0;
 
   picVA.reset();
+  qmTables.reset();
   for( auto& spectra : lostGrainSpectra )
   {
     spectra.clear();

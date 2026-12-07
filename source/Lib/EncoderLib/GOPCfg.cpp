@@ -125,6 +125,7 @@ void GOPCfg::initGopList( int refreshType, bool poc0idr, int intraPeriod, int go
   m_cfgGopList.assign( cfgGopList, cfgGopList + VVENC_MAX_GOP );
   m_maxRefOffset = std::max( 0, -minPrevPoc - m_maxGopSize );
   m_cuts.clear();
+  m_periodCutShaped = false;
   m_cutGopLists.clear();
   m_adjustNoLPcodingOrder = m_refreshType == VVENC_DRT_IDR_NO_RADL && m_fixIntraPeriod <= m_maxGopSize;
 }
@@ -189,23 +190,29 @@ void GOPCfg::getNextGopEntry( GOPEntry& gopEntry )
 
   // adaptive intra refresh: the cut picture starts a new intra period (the GOP before it was sized to end there),
   // unless an I picture would not pay there; then it only starts a GOP
-  bool atCut = false;
+  bool atCut      = false;
+  bool atIntraCut = false;
   if( ! m_cuts.empty() && m_nextPoc >= m_cuts.front().poc )
   {
-    atCut = m_nextPoc == m_cuts.front().poc;
-    if( atCut && m_numTillGop == 0 && m_cuts.front().intra )
+    atCut      = m_nextPoc == m_cuts.front().poc;
+    atIntraCut = atCut && m_cuts.front().intra;
+    if( atIntraCut && m_numTillGop == 0 )
     {
       m_numTillIntra = 0;
     }
     m_cuts.erase( m_cuts.begin() );
   }
-  const int cutLimit = m_cuts.empty() ? MAX_INT : m_cuts.front().poc - m_nextPoc; // pictures until the next cut
+  gopEntry.m_cutState = atIntraCut ? 2 : atCut ? 1 : 0;   // recorded in the first pass's stats, replayed in the final pass
+  const int cutLimit      = m_cuts.empty() ? MAX_INT : m_cuts.front().poc - m_nextPoc; // pictures until the next cut
+  const int intraCutLimit = xPicsTillIntraCut();                                         // ... the next one with an I picture
 
-  // adaptive intra refresh: a periodic refresh due less than a GOP before a known cut waits for the cut, one I picture
-  // there instead of two within a GOP (the look-ahead sees such a cut only now; the stream's first I picture stays)
-  if( m_numTillIntra == 0 && ! atCut && m_lastIntraPOC >= 0 && cutLimit < m_defGopSize )
+  // adaptive intra refresh: a periodic refresh due less than a GOP before a known cut with an I picture waits for that
+  // cut, one I picture there instead of two within a GOP (the look-ahead sees such a cut only now; the stream's first
+  // I picture stays). Only cuts with an I picture: a cut without one may still be revoked as a returning shot.
+  if( m_numTillIntra == 0 && ! atIntraCut && m_lastIntraPOC >= 0 && intraCutLimit < m_defGopSize )
   {
-    m_numTillIntra = cutLimit;
+    m_numTillIntra    = intraCutLimit;
+    m_periodCutShaped = true;
   }
 
   // mark start of intra
@@ -227,11 +234,12 @@ void GOPCfg::getNextGopEntry( GOPEntry& gopEntry )
   if( m_numTillGop == 0 )
   {
     const int prevGopSize = (int)m_gopList->size();
-    // adaptive intra refresh: a periodic refresh that would fall less than a GOP before a known cut moves to the cut,
-    // one I picture there instead of two within a GOP
-    if( m_numTillIntra > 0 && cutLimit > m_numTillIntra && cutLimit - m_numTillIntra < m_defGopSize )
+    // adaptive intra refresh: a periodic refresh that would fall less than a GOP before a known cut with an I picture
+    // moves to that cut, one I picture there instead of two within a GOP
+    if( m_numTillIntra > 0 && intraCutLimit > m_numTillIntra && intraCutLimit - m_numTillIntra < m_defGopSize )
     {
-      m_numTillIntra = cutLimit;
+      m_numTillIntra    = intraCutLimit;
+      m_periodCutShaped = true;
     }
     // check for start of new intra period
     if( m_numTillIntra == 0 )
@@ -243,6 +251,7 @@ void GOPCfg::getNextGopEntry( GOPEntry& gopEntry )
     {
       m_gopList = xGopListOfSize( cutLimit, m_gopList, m_nextPoc - m_lastIntraPOC ); // this GOP ends at the next cut
       m_adjustNoLPcodingOrder = false;
+      m_periodCutShaped       = true;
     }
     else
     {
@@ -258,7 +267,8 @@ void GOPCfg::getNextGopEntry( GOPEntry& gopEntry )
       }
       else
       {
-        // the pre-built lists do not fit when a refresh moved to a cut changed the remainder
+        // the pre-built lists fit every period that no cut has shaped
+        CHECK( ! m_periodCutShaped, "remaining size does not match size of pre-calculated gop list" );
         m_gopList = xGopListOfSize( remainSize, m_gopList, m_nextPoc - m_lastIntraPOC );
       }
       //if we have a full gop, we don't need to change the coding order...
@@ -291,7 +301,8 @@ void GOPCfg::xStartPeriodGopList( int poc )
   m_nextListIdx  = std::min( 1, (int)m_defaultGopLists.size() - 1 );
   m_numTillIntra = m_fixIntraPeriod;
   const int cutLimit = m_cuts.empty() ? MAX_INT : m_cuts.front().poc - poc;   // pictures until the next cut
-  if( cutLimit < (int)m_gopList->size() )
+  m_periodCutShaped  = cutLimit < (int)m_gopList->size();
+  if( m_periodCutShaped )
   {
     m_gopList = xGopListOfSize( cutLimit, nullptr, 0 );
   }
@@ -306,6 +317,107 @@ void GOPCfg::addCut( int poc, bool intra )
   {
     m_cuts.push_back( { poc, intra } );
   }
+}
+
+// Adaptive intra refresh: the shot that ended at fromPoc - 1 returns at toPoc, so the cuts from fromPoc up to toPoc
+// only bracket an insert (a flash, a cutaway) and are dropped: no I picture, no GOP shaped by them. The caller checked
+// with cutsRevocable that none of them shapes the GOP structure yet.
+void GOPCfg::revokeCuts( int fromPoc, int toPoc )
+{
+  const int gopEnd = std::max( m_nextPoc, 0 ) + m_numTillGop;   // the picture that starts the next GOP
+  for( auto cut = m_cuts.begin(); cut != m_cuts.end(); )
+  {
+    if( cut->poc >= fromPoc && cut->poc < toPoc )
+    {
+      CHECK( cut->poc == gopEnd, "a cut the current GOP ends at cannot be revoked" );
+      cut = m_cuts.erase( cut );
+      continue;
+    }
+    cut++;
+  }
+}
+
+// Adaptive intra refresh: can the cuts from fromPoc up to toPoc (all still without a GOP entry) be revoked, so that
+// the pictures from toPoc on reference the pictures before fromPoc, and no I picture is lost that comes for free?
+// - Not when the current GOP was sized to end at one of the cuts: a GOP after a GOP shorter than the default
+//   references nothing before its own first picture (xCreateGopList), so the pictures from toPoc on could not reach
+//   the shot. Cuts inside the current GOP start no GOP and are revocable.
+// - Not when a periodic refresh waits for one of the cuts (getNextGopEntry moves a refresh due less than a GOP before
+//   a cut with an I picture to that cut): that I picture replaces the refresh and costs nothing extra; revoked, the
+//   refresh would fall on its own picture just before the cut and the excursion would start without an I picture.
+// - Not when a periodic refresh falls between fromPoc and toPoc once the cuts are gone: it cuts the references to the
+//   shot before fromPoc.
+// So a revoke never adds an I picture: it only drops cut I pictures that come on top of the periodic ones.
+bool GOPCfg::cutsRevocable( int fromPoc, int toPoc ) const
+{
+  const int nextPoc = std::max( m_nextPoc, 0 );
+  const int gopEnd  = nextPoc + m_numTillGop;   // the picture that starts the next GOP
+  if( gopEnd >= fromPoc && gopEnd < toPoc
+      && std::any_of( m_cuts.begin(), m_cuts.end(), [gopEnd]( const SceneCut& cut ) { return cut.poc == gopEnd; } ) )
+  {
+    return false;
+  }
+  if( m_numTillIntra < 0 )
+  {
+    return true;   // no periodic refresh
+  }
+  int refresh = nextPoc + m_numTillIntra;
+  if( m_lastIntraPOC < 0 )
+  {
+    // the stream's first I picture waits for no cut
+    if( refresh >= fromPoc && refresh < toPoc )
+    {
+      return false;
+    }
+    refresh += m_fixIntraPeriod;
+  }
+  if( m_fixIntraPeriod <= 0 )
+  {
+    return true;   // no refresh after the first I picture
+  }
+  // follow the refresh through the cuts ahead as getNextGopEntry will place it
+  for( const SceneCut& cut : m_cuts )
+  {
+    if( ! cut.intra || cut.poc < gopEnd )
+    {
+      continue;   // no I picture at this cut, or a cut the current GOP already holds
+    }
+    while( refresh + m_defGopSize <= cut.poc )
+    {
+      if( refresh >= fromPoc && refresh < toPoc )
+      {
+        return false;   // a refresh on its own picture inside the excursion
+      }
+      refresh += m_fixIntraPeriod;   // due a GOP or more before the cut: stays on its own picture
+    }
+    if( cut.poc >= fromPoc )
+    {
+      if( refresh <= cut.poc )
+      {
+        return false;   // the refresh waits for this cut
+      }
+      break;
+    }
+    refresh = cut.poc + m_fixIntraPeriod;   // the cut's I picture starts a new intra period
+  }
+  while( refresh < fromPoc )
+  {
+    refresh += m_fixIntraPeriod;
+  }
+  return refresh >= toPoc;
+}
+
+// Adaptive intra refresh: pictures from the next one to get a GOP entry until the next known cut with an I picture.
+int GOPCfg::xPicsTillIntraCut() const
+{
+  for( const SceneCut& cut : m_cuts )
+  {
+    if( cut.intra )
+    {
+      return cut.poc - m_nextPoc;
+    }
+  }
+  return MAX_INT;
 }
 
 void GOPCfg::startIntraPeriod( GOPEntry& gopEntry )
@@ -1337,6 +1449,21 @@ void GOPCfg::xAdjustNoLPcodingOrder( GOPEntry& gopEntry, const int orgGopId ) co
   }
 
   return;
+}
+
+bool GOPCfg::isCodedAsIdr( bool isIrap, int poc, bool cra, bool poc0idr, bool& idrAbove0 )
+{
+  bool idr = false;
+  if( poc0idr && poc == 0 )
+  {
+    idr = true;
+  }
+  else if( isIrap )
+  {
+    idr = cra ? ! poc0idr && ! idrAbove0 : true;
+  }
+  idrAbove0 = idrAbove0 || ( idr && poc > 0 );
+  return idr;
 }
 
 } // namespace vvenc

@@ -77,6 +77,7 @@ POSSIBILITY OF SUCH DAMAGE.
 
 #include "EncoderLib/EncAdaptiveLoopFilter.h"
 #include "EncoderLib/CuTree.h"
+#include "EncoderLib/GOPCfg.h"
 #include "EncoderLib/BvSearchOps.h"
 #include "EncoderLib/SEIFilmGrainAnalyzer.h"
 
@@ -1123,6 +1124,134 @@ static bool check_xAllZeroLevels4x4( Quant* ref, Quant* opt, unsigned num_cases 
     }
   }
   return true;
+}
+
+// Quant::xDeQuantScaled, xQuantScaled and xNeedRdoqScaled (scaling lists): the block shapes they see (2xN chroma, 1xN
+// ISP, 64-wide with a 32-wide region), scales of the tables (scaling-list entries 1 ... 255), sparse and dense
+// coefficients so that xNeedRdoqScaled gives both answers, and both shift directions of the dequantization
+static bool check_scalingListKernels( Quant* ref, Quant* opt, unsigned num_cases )
+{
+  printf( "Testing Quant::xDeQuantScaled, xQuantScaled and xNeedRdoqScaled\n" );
+  DimensionGenerator rng;
+  static const std::pair<int, int> shapes[] = { { 2, 2 }, { 2, 8 }, { 8, 2 }, { 1, 16 }, { 4, 4 }, { 8, 16 }, { 32, 32 }, { 64, 16 }, { 16, 64 }, { 64, 64 } };
+  static const std::vector<int> quantScales    = { 26214, 23302, 20560, 18396, 16384, 14564, 13107, 11651, 10280 };
+  static const std::vector<int> invQuantScales = { 40, 45, 51, 57, 64, 72, 80, 90, 102 };
+  bool passed = true;
+  for( unsigned i = 0; i < num_cases && passed; i++ )
+  {
+    for( const auto& shape : shapes )
+    {
+      const int width = shape.first, height = shape.second, num = width * height;
+      const int regionWidth = std::min( width, 32 ), regionHeight = std::min( height, 32 );
+      const int quantScale = rng.getOneOf( quantScales ), invQuantScale = rng.getOneOf( invQuantScales );
+      const int entryMax   = rng.getOneOf<int>( { 16, 255 } );
+      const int maxAbs     = rng.getOneOf<int>( { 1, 64, 4096, 32767 } );
+      const bool sparse    = rng.get( 0, 1 );
+      std::vector<int>       quantCoef( num ), dequantCoef( num );
+      std::vector<TCoeff>    coef( num );
+      std::vector<TCoeffSig> level( num );
+      for( int n = 0; n < num; n++ )
+      {
+        const int entry = int( rng.get( 1, entryMax ) );
+        quantCoef[n]    = ( quantScale << 4 ) / entry;
+        dequantCoef[n]  = invQuantScale * entry;
+        coef[n]         = sparse && rng.get( 0, 15 ) ? 0 : int( rng.get( 0, 2 * maxAbs ) ) - maxAbs;
+        level[n]        = TCoeffSig( int( rng.get( 0, 65535 ) ) - 32768 );
+      }
+      const int qBits = int( rng.get( 14, 30 ) );
+      std::ostringstream sstm;
+      sstm << width << "x" << height << " qBits=" << qBits << " maxAbs=" << maxAbs << " sparse=" << sparse;
+
+      // the dequantization's input range as Quant::dequant derives it: products and shifts fit 32 bits
+      const int rightShift   = int( rng.get( 0, 12 ) ) - 3;
+      const int inputMaximum = ( 1 << ( std::min( 16, 17 + rightShift ) - 1 ) ) - 1;
+      std::vector<TCoeff> deqRef( num ), deqOpt( num );
+      ref->xDeQuantScaled( level.data(), dequantCoef.data(), deqRef.data(), num, rightShift, inputMaximum, 32767 );
+      opt->xDeQuantScaled( level.data(), dequantCoef.data(), deqOpt.data(), num, rightShift, inputMaximum, 32767 );
+      passed = compare_values_1d( "Quant xDeQuantScaled " + sstm.str() + " rightShift=" + std::to_string( rightShift ), deqRef.data(), deqOpt.data(), num ) && passed;
+
+      const int64_t add = int64_t( rng.getOneOf<int>( { 85, 171, 512, 1024 } ) ) << ( qBits - 9 );
+      std::vector<TCoeffSig> levRef( num, 0 ), levOpt( num, 0 );
+      std::vector<TCoeff>    duRef( num, 0 ), duOpt( num, 0 );
+      const TCoeff sumRef = ref->xQuantScaled( coef.data(), quantCoef.data(), width, regionWidth, regionHeight, qBits, add, 32767, levRef.data(), duRef.data() );
+      const TCoeff sumOpt = opt->xQuantScaled( coef.data(), quantCoef.data(), width, regionWidth, regionHeight, qBits, add, 32767, levOpt.data(), duOpt.data() );
+      passed = compare_value( "Quant xQuantScaled sum " + sstm.str(), sumRef, sumOpt ) && passed;
+      passed = compare_values_1d( "Quant xQuantScaled levels " + sstm.str(), levRef.data(), levOpt.data(), num ) && passed;
+      passed = compare_values_1d( "Quant xQuantScaled deltaU " + sstm.str(), duRef.data(), duOpt.data(), num ) && passed;
+
+      const int64_t addRdoq = int64_t( rng.getOneOf<int>( { 171, 256 } ) ) << ( qBits - 9 );
+      const int     efArea  = width * regionHeight;
+      passed = compare_value( "Quant xNeedRdoqScaled " + sstm.str(), int( ref->xNeedRdoqScaled( coef.data(), quantCoef.data(), efArea, addRdoq, qBits ) ),
+                              int( opt->xNeedRdoqScaled( coef.data(), quantCoef.data(), efArea, addRdoq, qBits ) ) ) && passed;
+    }
+  }
+  return passed;
+}
+
+// Quant::xQuantNearest, xLastLevelScanPos and xRaisableLevels (the tunes grain and film): the block shapes of
+// check_scalingListKernels, per-coefficient and flat scales, levels ending anywhere in the scan (none included), levels
+// lowered by RDOQ, and noise normalization's thresholds
+static bool check_tuneGrainKernels( Quant* ref, Quant* opt, unsigned num_cases )
+{
+  printf( "Testing Quant::xQuantNearest, xLastLevelScanPos and xRaisableLevels\n" );
+  DimensionGenerator rng;
+  static const std::pair<int, int> shapes[] = { { 2, 2 }, { 2, 8 }, { 8, 2 }, { 1, 16 }, { 16, 1 }, { 4, 4 }, { 8, 16 }, { 32, 32 }, { 64, 16 }, { 16, 64 }, { 64, 64 } };
+  static const std::vector<int> quantScales = { 26214, 23302, 20560, 18396, 16384, 14564, 13107, 11651, 10280 };
+  const TCoeffSig untouched = 0x5555;   // positions outside the region keep it
+  bool passed = true;
+  for( unsigned i = 0; i < num_cases && passed; i++ )
+  {
+    for( const auto& shape : shapes )
+    {
+      const int width = shape.first, height = shape.second, num = width * height;
+      const int regionWidth = std::min( width, 32 ), regionHeight = std::min( height, 32 ), regionSize = regionWidth * regionHeight;
+      const int  scale      = rng.getOneOf( quantScales );
+      const bool perPos     = rng.get( 0, 1 );
+      const int  maxAbs     = rng.getOneOf<int>( { 1, 64, 4096, 32767 } );
+      const bool sparse     = rng.get( 0, 1 );
+      std::vector<int>    quantCoef( num );
+      std::vector<TCoeff> coef( num );
+      for( int n = 0; n < num; n++ )
+      {
+        quantCoef[n] = ( scale << 4 ) / int( rng.get( 1, 255 ) );
+        coef[n]      = sparse && rng.get( 0, 15 ) ? 0 : int( rng.get( 0, 2 * maxAbs ) ) - maxAbs;
+      }
+      const int* scales = perPos ? quantCoef.data() : nullptr;
+      const int  shift  = int( rng.get( 14, 30 ) );
+      std::ostringstream sstm;
+      sstm << width << "x" << height << " shift=" << shift << " maxAbs=" << maxAbs << " sparse=" << sparse << " perPos=" << perPos;
+
+      std::vector<TCoeffSig> levRef( num, untouched ), levOpt( num, untouched );
+      const TCoeff sumRef = ref->xQuantNearest( coef.data(), scales, scale, width, regionWidth, regionHeight, shift, 32767, levRef.data() );
+      const TCoeff sumOpt = opt->xQuantNearest( coef.data(), scales, scale, width, regionWidth, regionHeight, shift, 32767, levOpt.data() );
+      passed = compare_value( "Quant xQuantNearest sum " + sstm.str(), sumRef, sumOpt ) && passed;
+      passed = compare_values_1d( "Quant xQuantNearest levels " + sstm.str(), levRef.data(), levOpt.data(), num ) && passed;
+
+      // the levels up to a random scan position, as RDOQ may leave them: some lowered by 1
+      const ScanElement* scan    = getScanOrder( SCAN_GROUPED_4x4, floorLog2( width ), floorLog2( height ) );
+      const uint32_t*    log2Sbb = g_log2SbbSize[floorLog2( width )][floorLog2( height )];
+      const int          numToLast = int( rng.get( 0, regionSize ) );
+      std::vector<TCoeffSig> level( num, 0 );
+      for( int scanPos = 0; scanPos < numToLast; scanPos++ )
+      {
+        const int       blkPos = scan[scanPos].idx;
+        const TCoeffSig lev    = levRef[blkPos];
+        level[blkPos] = lev != 0 && rng.get( 0, 3 ) == 0 ? TCoeffSig( lev - ( lev > 0 ? 1 : -1 ) ) : lev;
+      }
+      // the 4x4 sub-blocks' SIMD versions test whole sub-blocks
+      const int numScanPos = log2Sbb[0] == 2 && log2Sbb[1] == 2 ? ( ( numToLast + 15 ) & ~15 ) : numToLast;
+      passed = compare_value( "Quant xLastLevelScanPos " + sstm.str() + " numScanPos=" + std::to_string( numScanPos ),
+                              ref->xLastLevelScanPos( level.data(), width, scan, numScanPos, log2Sbb[0], log2Sbb[1] ),
+                              opt->xLastLevelScanPos( level.data(), width, scan, numScanPos, log2Sbb[0], log2Sbb[1] ) ) && passed;
+
+      const int threshold16 = rng.getOneOf<int>( { 4, 6, 8, 9, int( rng.get( 1, 15 ) ) } );
+      std::vector<TCoeffSig> maskRef( num, untouched ), maskOpt( num, untouched );
+      ref->xRaisableLevels( coef.data(), scales, scale, level.data(), width, regionWidth, regionHeight, shift, threshold16, maskRef.data() );
+      opt->xRaisableLevels( coef.data(), scales, scale, level.data(), width, regionWidth, regionHeight, shift, threshold16, maskOpt.data() );
+      passed = compare_values_1d( "Quant xRaisableLevels " + sstm.str() + " threshold16=" + std::to_string( threshold16 ), maskRef.data(), maskOpt.data(), num ) && passed;
+    }
+  }
+  return passed;
 }
 
 static bool check_dequantCoeffs( DepQuant* ref, DepQuant* opt, unsigned num_cases )
@@ -4341,85 +4470,6 @@ static bool check_HADs( RdCost* ref, RdCost* opt, unsigned num_cases, int width,
   return passed;
 }
 
-static bool check_SADwMask( RdCost* ref, RdCost* opt, unsigned num_cases, int width, int height )
-{
-  std::ostringstream sstm;
-  sstm << "RdCost::m_afpDistortFunc[0][DF_SAD_WITH_MASK] " << " w=" << width << " h=" << height;
-  printf( "Testing %s\n", sstm.str().c_str());
-
-  DimensionGenerator rng;
-  InputGenerator<Pel> g1{ 1, /*is_signed=*/false }; // Masks are either 0 or 1.
-  InputGenerator<Pel> g10{ 10, /*is_signed=*/false };
-
-  bool passed = true;
-  for( unsigned i = 0; i < num_cases; i++ )
-  {
-    int splitDir = rng.get( 0, GEO_NUM_PARTITION_MODE - 1 );
-    int maskStride = 0, maskStride2 = 0;
-    int stepX = 1;
-    Pel *sadMask;
-    int16_t angle = g_GeoParams[splitDir][0];
-    const int wIdx = floorLog2( width ) - GEO_MIN_CU_LOG2;
-    const int hIdx = floorLog2( height ) - GEO_MIN_CU_LOG2;
-    
-    if( g_angle2mirror[angle] == 2 )
-    {
-      maskStride  = -GEO_WEIGHT_MASK_SIZE;
-      maskStride2 = -width;
-      sadMask     = &g_globalGeoEncSADmask[g_angle2mask[g_GeoParams[splitDir][0]]]
-                      [( GEO_WEIGHT_MASK_SIZE - 1 - g_weightOffset[hIdx][wIdx][splitDir][1] ) * GEO_WEIGHT_MASK_SIZE
-                                                  + g_weightOffset[hIdx][wIdx][splitDir][0]
-                      ];
-    }
-    else if( g_angle2mirror[angle] == 1 )
-    {
-      stepX       = -1;
-      maskStride2 = width;
-      maskStride  = GEO_WEIGHT_MASK_SIZE;
-      sadMask     = &g_globalGeoEncSADmask[g_angle2mask[g_GeoParams[splitDir][0]]]
-                      [     GEO_WEIGHT_MASK_SIZE *     g_weightOffset[hIdx][wIdx][splitDir][1]
-                        + ( GEO_WEIGHT_MASK_SIZE - 1 - g_weightOffset[hIdx][wIdx][splitDir][0] )
-                      ];
-    }
-    else
-    {
-      maskStride  = GEO_WEIGHT_MASK_SIZE;
-      maskStride2 = -width;
-      sadMask     = &g_globalGeoEncSADmask[g_angle2mask[g_GeoParams[splitDir][0]]]
-                      [   g_weightOffset[hIdx][wIdx][splitDir][1] * GEO_WEIGHT_MASK_SIZE
-                        + g_weightOffset[hIdx][wIdx][splitDir][0]
-                      ];
-    }
-    int org_stride  = rng.get( width, g_fastUnitTest ? 256 : 1024 );
-    int cur_stride  = rng.get( width, g_fastUnitTest ? 256 : 1024 );
-    std::vector<Pel> orgBuf( org_stride * height );
-    std::vector<Pel> curBuf( cur_stride * height );
-
-    DistParam dtParam;
-    dtParam.org.buf = orgBuf.data();
-    dtParam.org.stride = org_stride;
-    dtParam.cur.buf = curBuf.data();
-    dtParam.cur.stride = cur_stride;
-    dtParam.mask = sadMask;
-    dtParam.maskStride = maskStride;
-    dtParam.maskStride2 = maskStride2;
-    dtParam.org.width = width;
-    dtParam.org.height = height;
-    dtParam.bitDepth = 10;
-    dtParam.subShift = 0; // always 0 for GEO
-    dtParam.applyWeight = 0;  // applyWeight appears to be always zero.
-    dtParam.stepX = stepX;
-
-    std::generate( orgBuf.begin(), orgBuf.end(), g10 );
-    std::generate( curBuf.begin(), curBuf.end(), g10 );
-
-    Distortion sum_ref = ref->m_afpDistortFunc[0][DF_SAD_WITH_MASK]( dtParam );
-    Distortion sum_opt = opt->m_afpDistortFunc[0][DF_SAD_WITH_MASK]( dtParam );
-    passed = compare_value( sstm.str(), sum_ref, sum_opt ) && passed;
-  }
-  return passed;
-}
-
 // The IBC block vector bits of a line of search positions: the SIMD line against the C line, and the column (whose
 // predictors and coordinates are transposed) against getBitsMultiplePredsIBC per vector. The predictors and positions
 // cover the 18 bits of an Mv component, multiples of 4 for the sample-precision candidates, and both orders of the two
@@ -4470,140 +4520,102 @@ static bool check_bvBitsLineIBC( RdCost* ref, RdCost* opt, unsigned num_cases )
   return true;
 }
 
-// psy-rd's n x n Walsh-Hadamard fine-band kernels (n = 8 or 4). Besides random 10-bit samples: the unclipped prediction +
-// residual sums the transform decisions pass (-1023 ... 2046, here the whole signed 12-bit range), any int16 value (the
-// 4x4 kernel gets the int16-wrapped sums of the C path), a flat block (all AC 0), the largest sample everywhere and a
-// 0 / 1023 checkerboard (all energy in one AC coefficient, inside the band).
-static bool check_psyBand( RdCost* ref, RdCost* opt, int n, unsigned num_cases )
+// AC bias's source tile energies (tune grain): 8x8 and 4x4 tiles of a 10-bit source, side by side (step = tile) or
+// overlapping on the 4-sample grid (step 4), and a 0 / 1023 checkerboard (the largest AC energy)
+static bool check_acTileEnergies( RdCost* ref, RdCost* opt, unsigned num_cases )
 {
-  const std::string name = n == 8 ? "RdCost::m_psyBand8x8" : "RdCost::m_psyBand4x4";
-  printf( "Testing %s\n", name.c_str() );
-  auto kernel = [n]( RdCost* rdCost ) { return n == 8 ? rdCost->m_psyBand8x8 : rdCost->m_psyBand4x4; };
-
-  DimensionGenerator rng;
-  InputGenerator<Pel> g10{ 10, /*is_signed=*/false };
-  InputGenerator<Pel> g12{ 12, /*is_signed=*/true };
-  auto                any16 = []() { return Pel( ( rand() << 8 ) ^ rand() ); };   // any int16 value (RAND_MAX may be only 2^15 - 1)
-
-  bool passed = true;
-  for( unsigned i = 0; i < num_cases + 3; i++ )
-  {
-    const int        stride = rng.get( n, 64 );
-    std::vector<Pel> buf( stride * n );
-    if( i < num_cases )
-    {
-      if( i % 3 == 2 )
-        std::generate( buf.begin(), buf.end(), any16 );
-      else
-        std::generate( buf.begin(), buf.end(), i & 1 ? g12 : g10 );
-    }
-    else
-    {
-      for( int y = 0; y < n; y++ )
-        for( int x = 0; x < stride; x++ )
-          buf[y * stride + x] = i == num_cases ? 512 : i == num_cases + 1 ? 1023 : ( ( x + y ) & 1 ) * 1023;
-    }
-    passed = compare_value( name, kernel( ref )( buf.data(), stride ), kernel( opt )( buf.data(), stride ) ) && passed;
-  }
-  return passed;
-}
-
-// psy-rd's group sums of an 8x8 block: a 10-bit block alone, with an 11-bit signed residual, and with any 16-bit second
-// block (the sum then wraps as Pel in every version)
-static bool check_psyGroupSums( RdCost* ref, RdCost* opt, int n, unsigned num_cases )
-{
-  const std::string name      = n == 8 ? "RdCost::m_psyGroupSums8x8" : "RdCost::m_psyGroupSums4x4";
-  const int         numGroups = n == 8 ? PSY_NUM_GROUPS : PSY_NUM_GROUPS_4x4;
-  const auto        refFunc   = n == 8 ? ref->m_psyGroupSums8x8 : ref->m_psyGroupSums4x4;
-  const auto        optFunc   = n == 8 ? opt->m_psyGroupSums8x8 : opt->m_psyGroupSums4x4;
-  printf( "Testing %s\n", name.c_str() );
-
-  DimensionGenerator rng;
-  InputGenerator<Pel> g10{ 10, /*is_signed=*/false };
-  InputGenerator<Pel> g11{ 11, /*is_signed=*/true };
-
-  bool passed = true;
-  for( unsigned i = 0; i < num_cases; i++ )
-  {
-    const int        strideA = rng.get( n, 64 ), strideB = rng.get( n, 64 );
-    std::vector<Pel> a( strideA * n ), b( strideB * n );
-    std::generate( a.begin(), a.end(), g10 );
-    if( i % 3 == 2 )
-    {
-      std::generate( b.begin(), b.end(), []() { return Pel( ( rand() << 8 ) ^ rand() ); } );
-    }
-    else
-    {
-      std::generate( b.begin(), b.end(), g11 );
-    }
-    const Pel* bPtr = ( i % 3 ) ? b.data() : nullptr;
-    int64_t    sumsRef[PSY_NUM_GROUPS], sumsOpt[PSY_NUM_GROUPS];
-    refFunc( a.data(), strideA, bPtr, strideB, sumsRef );
-    optFunc( a.data(), strideA, bPtr, strideB, sumsOpt );
-    for( int g = 0; g < numGroups; g++ )
-    {
-      passed = compare_value( name, sumsRef[g], sumsOpt[g] ) && passed;
-    }
-
-    // the grouped difference of the same block against random source sums of the size of a random 10-bit block's
-    // (the differences take both signs), in a table exactly as long as the block's groups (no read past its end)
-    std::vector<int32_t> orgGroups( numGroups );
-    std::generate( orgGroups.begin(), orgGroups.end(), []() { return int32_t( rand() % 32768 ); } );
-    const auto diffRef = n == 8 ? ref->m_psyGroupDiff8x8 : ref->m_psyGroupDiff4x4;
-    const auto diffOpt = n == 8 ? opt->m_psyGroupDiff8x8 : opt->m_psyGroupDiff4x4;
-    int64_t    recL1Ref, recL1Opt;
-    passed = compare_value( name + " diff", diffRef( a.data(), strideA, bPtr, strideB, orgGroups.data(), &recL1Ref ),
-                            diffOpt( a.data(), strideA, bPtr, strideB, orgGroups.data(), &recL1Opt ) ) && passed;
-    passed = compare_value( name + " band L1", recL1Ref, recL1Opt ) && passed;
-  }
-  return passed;
-}
-
-// psy-rd's picture tables from 4x4 transforms: the group sums of the 8x8 and 4x4 blocks of a 12x8 source area (two
-// rows of three 4x4 blocks: an odd count) through the tile kernels against the direct group sums of the C version
-static bool check_psyTiles( RdCost* ref, RdCost* opt, unsigned num_cases )
-{
-  printf( "Testing RdCost::m_psyTransform4x4Tiles, m_psyTileGroupSums4x4, m_psyTileGroupSums8x8\n" );
+  printf( "Testing RdCost::m_acTileEnergies\n" );
   DimensionGenerator  rng;
   InputGenerator<Pel> g10{ 10, /*is_signed=*/false };
-  bool                passed = true;
+
+  bool passed = true;
   for( unsigned i = 0; i < num_cases; i++ )
   {
-    const int        stride = rng.get( 12, 64 );
-    std::vector<Pel> src( stride * 8 );
-    std::generate( src.begin(), src.end(), g10 );
-    int32_t tilesRef[2][3 * 16], tilesOpt[2][3 * 16];
-    for( int row = 0; row < 2; row++ )
+    const int        tile     = rand() % 2 ? 8 : 4;
+    const int        step     = rand() % 2 ? tile : 4;
+    const int        numTiles = rng.get( 1, 20 );
+    const int        width    = ( numTiles - 1 ) * step + tile;
+    const int        stride   = rng.get( width, width + 16 );
+    std::vector<Pel> src( stride * tile );
+    if( i % 8 == 7 )
     {
-      ref->m_psyTransform4x4Tiles( src.data() + 4 * row * stride, stride, 3, tilesRef[row] );
-      opt->m_psyTransform4x4Tiles( src.data() + 4 * row * stride, stride, 3, tilesOpt[row] );
-      for( int c = 0; c < 3 * 16; c++ )
+      for( int y = 0; y < tile; y++ )
+        for( int x = 0; x < width; x++ )
+          src[y * stride + x] = ( x + y ) & 1 ? 1023 : 0;
+    }
+    else
+    {
+      std::generate( src.begin(), src.end(), g10 );
+    }
+    std::vector<int32_t> refEnergies( numTiles ), optEnergies( numTiles );
+    ref->m_acTileEnergies( src.data(), stride, tile, step, numTiles, refEnergies.data() );
+    opt->m_acTileEnergies( src.data(), stride, tile, step, numTiles, optEnergies.data() );
+    const std::string context = "RdCost::m_acTileEnergies " + std::to_string( tile ) + "x" + std::to_string( tile ) + " step " + std::to_string( step );
+    passed = compare_values_1d( context, refEnergies.data(), optEnergies.data(), numTiles ) && passed;
+  }
+  return passed;
+}
+
+// AC bias's energy gap (tune grain) on blocks of 4 to 64 wide and high: a 10-bit source against a 10-bit reconstruction
+// alone, plus a prediction residual of 11 bits, or plus any 16-bit residual (unclipped); and the extremes: a 0 / 1023
+// checkerboard against a flat block, residuals of +-32768 in a checkerboard (the largest AC energy), and all -32768 (a
+// negative DC). The source's tile energies come in either of the encoder's layouts: the picture's table on the 4-sample
+// grid (a tile every tile / 4 entries) or the block's own tiles side by side.
+static bool check_acEnergyGap( RdCost* ref, RdCost* opt, unsigned num_cases )
+{
+  printf( "Testing RdCost::m_acEnergyGap\n" );
+  DimensionGenerator  rng;
+  InputGenerator<Pel> g10{ 10, /*is_signed=*/false };
+  InputGenerator<Pel> g11{ 11, /*is_signed=*/true };
+  auto                any16 = []() { return Pel( ( rand() << 8 ) ^ rand() ); };   // any int16 value (RAND_MAX may be only 2^15 - 1)
+  const int           sizes[] = { 4, 8, 16, 32, 64 };
+
+  bool passed = true;
+  for( unsigned i = 0; i < num_cases; i++ )
+  {
+    const int        width = sizes[rand() % 5], height = sizes[rand() % 5];
+    const int        orgStride = rng.get( width, 80 ), recStride = rng.get( width, 80 ), resiStride = rng.get( width, 80 );
+    std::vector<Pel> org( orgStride * height ), rec( recStride * height ), resi( resiStride * height );
+    const int        kind = i % 4;   // 0: no residual, 1: 11-bit residual, 2: any 16-bit residual, 3: extremes
+    if( kind < 3 )
+    {
+      std::generate( org.begin(), org.end(), g10 );
+      std::generate( rec.begin(), rec.end(), g10 );
+      if( kind == 1 )
+        std::generate( resi.begin(), resi.end(), g11 );
+      else
+        std::generate( resi.begin(), resi.end(), any16 );
+    }
+    else
+    {
+      const int extreme = ( i / 4 ) % 3;
+      for( int y = 0; y < height; y++ )
       {
-        passed = compare_value( "RdCost::m_psyTransform4x4Tiles", tilesRef[row][c], tilesOpt[row][c] ) && passed;
-      }
-      for( int t = 0; t < 3; t++ )
-      {
-        int64_t direct[PSY_NUM_GROUPS_4x4];
-        int32_t sums[PSY_NUM_GROUPS_4x4];
-        ref->m_psyGroupSums4x4( src.data() + 4 * row * stride + 4 * t, stride, nullptr, 0, direct );
-        opt->m_psyTileGroupSums4x4( tilesOpt[row] + 16 * t, sums );
-        for( int g = 0; g < PSY_NUM_GROUPS_4x4; g++ )
+        for( int x = 0; x < width; x++ )
         {
-          passed = compare_value( "RdCost::m_psyTileGroupSums4x4", direct[g], int64_t( sums[g] ) ) && passed;
+          const bool black = ( x + y ) & 1;
+          org[y * orgStride + x]   = extreme == 0 ? 512 : black ? 1023 : 0;
+          rec[y * recStride + x]   = extreme == 2 ? 0 : black ? 1023 : 0;
+          resi[y * resiStride + x] = extreme == 1 ? ( black ? 32767 : -32768 ) : -32768;
         }
       }
     }
-    for( int t = 0; t < 2; t++ )
+    const Pel*        resiPtr = kind == 0 || ( kind == 3 && ( i / 4 ) % 3 == 0 ) ? nullptr : resi.data();
+    // the source's energies by the C reference, so that only m_acEnergyGap is compared here
+    const int            tile     = width >= 8 && height >= 8 ? 8 : 4;
+    const bool           gridded  = rand() % 2;
+    const int            step     = gridded ? 4 : tile;                    // samples from one tile to the next in a row
+    const int            perRow   = gridded ? width / 4 : width / tile;    // entries in a row of the table
+    const ptrdiff_t      rowStep  = gridded ? tile / 4 * perRow : perRow;  // entries from one row of tiles to the next
+    std::vector<int32_t> energies( perRow * ( height / 4 ), 0 );
+    for( int y = 0; y + tile <= height; y += gridded ? 4 : tile )
     {
-      int64_t direct[PSY_NUM_GROUPS];
-      int32_t sums[PSY_NUM_GROUPS];
-      ref->m_psyGroupSums8x8( src.data() + 4 * t, stride, nullptr, 0, direct );
-      opt->m_psyTileGroupSums8x8( tilesOpt[0] + 16 * t, tilesOpt[0] + 16 * ( t + 1 ), tilesOpt[1] + 16 * t, tilesOpt[1] + 16 * ( t + 1 ), sums );
-      for( int g = 0; g < PSY_NUM_GROUPS; g++ )
-      {
-        passed = compare_value( "RdCost::m_psyTileGroupSums8x8", direct[g], int64_t( sums[g] ) ) && passed;
-      }
+      ref->m_acTileEnergies( &org[y * orgStride], orgStride, tile, step, ( width - tile ) / step + 1, &energies[y / step * perRow] );
     }
+    const int         energyStep = gridded ? tile / 4 : 1;
+    const std::string context    = "RdCost::m_acEnergyGap " + std::to_string( width ) + "x" + std::to_string( height ) + ( resiPtr ? " with residual" : "" ) + ( gridded ? " (grid table)" : "" );
+    passed = compare_value( context, ref->m_acEnergyGap( energies.data(), rowStep, energyStep, rec.data(), recStride, resiPtr, resiStride, width, height ),
+                            opt->m_acEnergyGap( energies.data(), rowStep, energyStep, rec.data(), recStride, resiPtr, resiStride, width, height ) ) && passed;
   }
   return passed;
 }
@@ -4618,12 +4630,8 @@ static bool test_RdCost()
   unsigned num_cases = NUM_CASES;
   bool passed = true;
   passed = check_bvBitsLineIBC( &ref, &opt, 10 * num_cases ) && passed;
-  for( int n : { 8, 4 } )
-  {
-    passed = check_psyGroupSums( &ref, &opt, n, 10 * num_cases ) && passed;
-    passed = check_psyBand( &ref, &opt, n, 10 * num_cases ) && passed;
-  }
-  passed = check_psyTiles( &ref, &opt, 10 * num_cases ) && passed;
+  passed = check_acTileEnergies( &ref, &opt, 10 * num_cases ) && passed;
+  passed = check_acEnergyGap( &ref, &opt, 10 * num_cases ) && passed;
   std::array<int, 8> widths = { 1, 2, 4, 8, 16, 32, 64, 128 };
   std::array<int, 7> heights = { 2, 4, 8, 16, 32, 64, 128 };
 
@@ -4646,11 +4654,6 @@ static bool test_RdCost()
         }
         passed = check_HADs( &ref, &opt, num_cases, w, h, /*fast=*/true, /*generic=*/true, /*stop=*/true ) && passed;
         passed = check_HADs( &ref, &opt, num_cases, w, h, /*fast=*/false, /*generic=*/true, /*stop=*/true ) && passed;
-      }
-
-      if (w >= GEO_MIN_CU_SIZE && h >= GEO_MIN_CU_SIZE && w <= GEO_MAX_CU_SIZE && h <= GEO_MAX_CU_SIZE)
-      {
-        passed = check_SADwMask( &ref, &opt, num_cases, w, h ) && passed;
       }
     }
   }
@@ -5178,51 +5181,6 @@ static bool check_width2Ops( PelBufferOps* ref, PelBufferOps* opt, unsigned num_
   return true;
 }
 
-// sub4 and sub8 with any Pel values (the SIMD versions wrap around like C) for the widths AreaBuf::subtract passes them
-// (multiples of 8 to sub8, other multiples of 4 to sub4); the whole destination is compared, so that writes beyond the
-// block and samples left out are found
-static bool check_sub( PelBufferOps* ref, PelBufferOps* opt, unsigned num_cases )
-{
-  printf( "Testing PelBufferOps::sub4, sub8\n" );
-  DimensionGenerator rng;
-  auto anyPel = []() { return Pel( ( rand() << 8 ) ^ rand() ); };
-  static constexpr int maxStride = 128 + 16, maxHeight = 64;
-  Pel* src0 = ( Pel* ) xMalloc( Pel, maxStride * maxHeight );
-  Pel* src1 = ( Pel* ) xMalloc( Pel, maxStride * maxHeight );
-
-  bool ok = true;
-  for( unsigned i = 0; ok && i < num_cases; i++ )
-  {
-    const int width      = rng.getOneOf<int>( { 4, 12, 8, 16, 24, 32, 48, 64, 128 } );
-    const int height     = rng.get( 1, maxHeight );
-    const int src0Stride = ( ( width + 7 ) & ~7 ) + 8 * rng.get( 0, 2 );
-    const int src1Stride = ( ( width + 7 ) & ~7 ) + 8 * rng.get( 0, 2 );
-    const int dstStride  = width + rng.get( 0, 9 );
-    std::generate( src0, src0 + src0Stride * height, anyPel );
-    std::generate( src1, src1 + src1Stride * height, anyPel );
-    std::vector<Pel> dstRef( dstStride * height, 0x5a5a ), dstOpt( dstStride * height, 0x5a5a );
-
-    if( width & 7 )
-    {
-      ref->sub4( src0, src0Stride, src1, src1Stride, dstRef.data(), dstStride, width, height );
-      opt->sub4( src0, src0Stride, src1, src1Stride, dstOpt.data(), dstStride, width, height );
-    }
-    else
-    {
-      ref->sub8( src0, src0Stride, src1, src1Stride, dstRef.data(), dstStride, width, height );
-      opt->sub8( src0, src0Stride, src1, src1Stride, dstOpt.data(), dstStride, width, height );
-    }
-
-    std::ostringstream sstm;
-    sstm << "sub " << width << "x" << height << " strides=" << src0Stride << "," << src1Stride << "," << dstStride;
-    ok = compare_values_1d( sstm.str(), dstRef.data(), dstOpt.data(), dstStride * height );
-  }
-
-  xFree( src0 );
-  xFree( src1 );
-  return ok;
-}
-
 // sub4 serves the widths that are a multiple of 4 but not of 8 (PelBuf::subtract), so 12, 20, ... as well as 4.
 static bool check_sub4( PelBufferOps* ref, PelBufferOps* opt, unsigned num_cases )
 {
@@ -5712,6 +5670,76 @@ static bool check_blockStats4x4( PelBufferOps* ref, PelBufferOps* opt, unsigned 
   return true;
 }
 
+// The picture statistics of the tune grain and tune film probes: random sizes (from 1 x 1, so the noise estimate's
+// C columns and empty interiors are covered), strides, block counts and edge thresholds; 8- and 10-bit samples that
+// are random, extreme or smooth (small noise on a flat level, so the noise estimate's gradient test both passes and
+// fails), and 12-bit samples (the noise estimate's C fallback).
+static bool check_psyTunePictureStats( PelBufferOps* ref, PelBufferOps* opt, unsigned num_cases )
+{
+  printf( "Testing PelBufferOps::sumShifted, blockSumsShifted8x8 and smoothLaplacianSums\n" );
+  DimensionGenerator rng;
+
+  for( unsigned i = 0; i < num_cases; i++ )
+  {
+    const int bitDepth = i % 4 == 3 ? 12 : i % 2 ? 10 : 8;
+    const int shift    = bitDepth - 8;
+    InputGenerator<Pel>  pixels{ unsigned( bitDepth ), /*is_signed=*/false };
+    MinMaxGenerator<Pel> extremes{ unsigned( bitDepth ), /*is_signed=*/false };
+    const int level = 1 << ( bitDepth - 1 );
+    const int noise = rng.get( 0, 8 << shift );
+    auto fill = [&]( std::vector<Pel>& samples )
+    {
+      if( i % 3 == 0 )
+      {
+        std::generate( samples.begin(), samples.end(), pixels );
+      }
+      else if( i % 3 == 1 )
+      {
+        std::generate( samples.begin(), samples.end(), extremes );
+      }
+      else
+      {
+        std::generate( samples.begin(), samples.end(), [&]() { return Pel( rng.get( level - noise, level + noise ) ); } );
+      }
+    };
+
+    const int width  = rng.get( 1, 80 );
+    const int height = rng.get( 1, 24 );
+    const int stride = width + rng.get( 0, 16 );
+    std::vector<Pel> picture( stride * height );
+    fill( picture );
+    const int edgeThreshold = i % 2 ? 50 : rng.get( 0, 300 );
+    int64_t sumRef = -1, countRef = -1, sumOpt = -2, countOpt = -2;
+    ref->smoothLaplacianSums( picture.data(), stride, width, height, bitDepth, edgeThreshold, sumRef, countRef );
+    opt->smoothLaplacianSums( picture.data(), stride, width, height, bitDepth, edgeThreshold, sumOpt, countOpt );
+
+    std::ostringstream sstm;
+    sstm << width << "x" << height << " bitDepth=" << bitDepth;
+    if( !compare_value( "sumShifted " + sstm.str(), ref->sumShifted( picture.data(), stride, width, height, shift ),
+                                                    opt->sumShifted( picture.data(), stride, width, height, shift ) )
+     || !compare_value( "smoothLaplacianSums sum " + sstm.str(), sumRef, sumOpt )
+     || !compare_value( "smoothLaplacianSums count " + sstm.str(), countRef, countOpt ) )
+    {
+      return false;
+    }
+
+    const int numBlocks   = rng.get( 1, 9 );
+    const int blockStride = 8 * numBlocks + rng.get( 0, 16 );
+    std::vector<Pel> blocks( 8 * blockStride );
+    fill( blocks );
+    std::vector<int> sumsRef( numBlocks + 1, -1 ), squaresRef( numBlocks + 1, -1 ), sumsOpt( numBlocks + 1, -1 ), squaresOpt( numBlocks + 1, -1 );
+    ref->blockSumsShifted8x8( blocks.data(), blockStride, numBlocks, shift, sumsRef.data(), squaresRef.data() );
+    opt->blockSumsShifted8x8( blocks.data(), blockStride, numBlocks, shift, sumsOpt.data(), squaresOpt.data() );
+    const std::string blockCase = "blockSumsShifted8x8 numBlocks=" + std::to_string( numBlocks ) + " bitDepth=" + std::to_string( bitDepth );
+    if( !compare_values_1d( blockCase + " sum", sumsRef.data(), sumsOpt.data(), numBlocks + 1 )
+     || !compare_values_1d( blockCase + " sumSquares", squaresRef.data(), squaresOpt.data(), numBlocks + 1 ) )
+    {
+      return false;
+    }
+  }
+  return true;
+}
+
 // Directional gradient sums of the CU split decision: square and non-square sizes 2 ... 128 (the SIMD version starts
 // at width 16), random strides, 10-bit and 15-bit samples.
 static bool check_absGradientSums( PelBufferOps* ref, PelBufferOps* opt, unsigned num_cases )
@@ -5988,7 +6016,6 @@ static bool test_PelBufferOps()
   passed = check_copyClip( &ref, &opt, num_cases ) && passed;
   passed = check_copyClipScalarTail( &ref, num_cases ) && passed;
   passed = check_width2Ops( &ref, &opt, num_cases ) && passed;
-  passed = check_sub( &ref, &opt, num_cases ) && passed;
   passed = check_sub4( &ref, &opt, num_cases ) && passed;
   passed = check_sub8( &ref, &opt, num_cases ) && passed;
   passed = check_pictureChecksum( &ref, &opt, num_cases ) && passed;
@@ -6001,6 +6028,7 @@ static bool test_PelBufferOps()
   passed = check_linTf( &ref, &opt, num_cases ) && passed;
   passed = check_highPassCorrelation( &ref, &opt, num_cases ) && passed;
   passed = check_blockStats4x4( &ref, &opt, num_cases ) && passed;
+  passed = check_psyTunePictureStats( &ref, &opt, num_cases ) && passed;
   passed = check_absGradientSums( &ref, &opt, num_cases ) && passed;
   passed = check_sumAbsDeviation( &ref, &opt, num_cases ) && passed;
   passed = check_qpaActivity( &ref, &opt, num_cases ) && passed;
@@ -8120,12 +8148,47 @@ static bool test_LoopFilterPelLuma()
 // The row and block kernels of the film grain analysis, as FGAnalyzer::initKernels() selects them for this CPU,
 // against the scalar kernels, on random rows of widths 1..70 and two large widths, with extreme values. Nothing may be
 // written past the row.
+
+// The 16x16 DCT-II of VTM's film grain analysis, a matrix multiplication with a rounding shift 8 after each stage
+static void fgaSquaredDct16Reference( const Pel* src, int stride, int maxRange, double* sum )
+{
+  constexpr int N = 16;
+  const TMatrixCoeff* tr = g_trCoreDCT2P16[ TRANSFORM_FORWARD ][ 0 ];
+  int horizontal[ N ][ N ];   // [horizontal frequency][row]
+  for( int u = 0; u < N; u++ )
+  {
+    for( int y = 0; y < N; y++ )
+    {
+      int acc = 0;
+      for( int k = 0; k < N; k++ )
+      {
+        acc += tr[ u * N + k ] * src[ y * stride + k ];
+      }
+      horizontal[ u ][ y ] = ( acc + 128 ) >> 8;
+    }
+  }
+  for( int u = 0; u < N; u++ )
+  {
+    for( int v = 0; v < N; v++ )
+    {
+      int acc = 0;
+      for( int k = 0; k < N; k++ )
+      {
+        acc += horizontal[ u ][ k ] * tr[ v * N + k ];
+      }
+      const int64_t c = Clip3( -maxRange, maxRange, ( acc + 128 ) >> 8 );
+      sum[ u * N + v ] += (double) ( c * c );
+    }
+  }
+}
+
 static bool test_FGAnalyzerKernels()
 {
   printf( "Testing the film grain analysis kernels\n" );
 
   vvenc::FgaRowKernels k;
   vvenc::FGAnalyzer::initKernels( k );
+  g_tCoeffOps.initTCoeffOps();   // fgaSquaredDct16 uses the transform's SIMD
 
   std::mt19937 rng( 7 );
   long long    bad = 0;
@@ -8224,13 +8287,10 @@ static bool test_FGAnalyzerKernels()
         blk[ ( rep % 16 ) * stride + ( rep / 16 ) % 16 ] = 1;   // a single non-zero sample
       }
       bad += vvenc::fgaIsZeroBlockCore( blk.data(), stride ) != k.isZeroBlock( blk.data(), stride );
-      int64_t s1, sq1, s2, sq2;
-      vvenc::fgaBlockSumsCore( blk.data(), stride, s1, sq1 );
-      k.blockSums( blk.data(), stride, s2, sq2 );
-      bad += s1 != s2 || sq1 != sq2;
+      // fgaSquaredDct16 (the transform's DCT-II) against the matrix multiplication of VTM's film grain analysis
       std::vector<double> dct1( 256, 0.5 ), dct2( 256, 0.5 );
-      vvenc::fgaSquaredDct16Core( blk.data(), stride, ( 1 << ( bd + 4 ) ) - 1, dct1.data() );
-      k.squaredDct16( blk.data(), stride, ( 1 << ( bd + 4 ) ) - 1, dct2.data() );
+      fgaSquaredDct16Reference( blk.data(), stride, ( 1 << ( bd + 4 ) ) - 1, dct1.data() );
+      vvenc::fgaSquaredDct16( blk.data(), stride, ( 1 << ( bd + 4 ) ) - 1, dct2.data() );
       bad += dct1 != dct2;
     }
   }
@@ -9151,6 +9211,8 @@ static bool test_Quant()
   passed             = check_quant( &ref, &opt, num_cases ) && passed;
   passed             = check_xFindFirstPos( &ref, &opt, num_cases ) && passed;
   passed             = check_xAllZeroLevels4x4( &ref, &opt, num_cases ) && passed;
+  passed             = check_scalingListKernels( &ref, &opt, num_cases ) && passed;
+  passed             = check_tuneGrainKernels( &ref, &opt, num_cases ) && passed;
   return passed;
 }
 #endif // ENABLE_SIMD_OPT_QUANT
@@ -9260,19 +9322,30 @@ static bool check_tplPredError( TplPredErrorFn opt, unsigned num_cases )
   return passed;
 }
 
-// The CU-tree look-ahead's 2x2 down-sampling of one row.
-static bool check_tplDownsampleRow( TplDownsampleRowFn opt, unsigned num_cases )
+// The tune grain and film block QPs' unit sums, exact: values of widely different magnitudes make the sums depend on
+// the order of the additions.
+template<int BPU>
+static bool check_tplUnitSums( TplUnitSumsFn opt, unsigned num_cases )
 {
-  InputGenerator<Pel> pelGen( 10, /*is_signed=*/false );
+  const auto value = []() { return std::ldexp( 1.0 + rand() / double( RAND_MAX ), rand() % 40 - 10 ); };
   bool passed = true;
   for( unsigned n = 0; n < num_cases; n++ )
   {
-    const int width = 1 + rand() % 100;
-    std::vector<Pel> src( 2 * 2 * width ), dstRef( width ), dstOpt( width );
-    for( auto& v : src ) v = pelGen();
-    tplDownsampleRowCore( src.data(), 2 * width, dstRef.data(), width );
-    opt                 ( src.data(), 2 * width, dstOpt.data(), width );
-    passed = compare_values_1d( "tplDownsampleRow width=" + std::to_string( width ), dstRef.data(), dstOpt.data(), width ) && passed;
+    const int numUnits = 1 + rand() % 13;
+    const int stride   = numUnits * BPU + rand() % 5;
+    std::vector<double> propDist( BPU * stride ), propRate( BPU * stride );
+    std::vector<float>  distRec ( BPU * stride );
+    for( int i = 0; i < BPU * stride; i++ )
+    {
+      propDist[i] = value();
+      propRate[i] = value();
+      distRec [i] = float( value() );
+    }
+    std::vector<double> ref( 3 * numUnits ), got( 3 * numUnits );    // propDist, propRate and distRec sums
+    tplUnitSumsCore<BPU>( propDist.data(), propRate.data(), distRec.data(), stride, numUnits, &ref[0], &ref[numUnits], &ref[2 * numUnits] );
+    opt                 ( propDist.data(), propRate.data(), distRec.data(), stride, numUnits, &got[0], &got[numUnits], &got[2 * numUnits] );
+    const std::string ctx = "tplUnitSums" + std::to_string( BPU ) + " units=" + std::to_string( numUnits ) + " propDist, propRate, dist";
+    passed = compare_values_1d( ctx, ref.data(), got.data(), 3 * numUnits ) && passed;
   }
   return passed;
 }
@@ -9298,7 +9371,8 @@ static bool test_CuTree()
   passed = check_tplPredBlock<16>( cuTree.m_predBlock[TPL_BLK_16], num_cases ) && passed;
   passed = check_tplPredError<8> ( cuTree.m_predError[TPL_BLK_8],  num_cases ) && passed;
   passed = check_tplPredError<16>( cuTree.m_predError[TPL_BLK_16], num_cases ) && passed;
-  passed = check_tplDownsampleRow( cuTree.m_downsampleRow, num_cases ) && passed;
+  passed = check_tplUnitSums<4>( cuTree.m_unitSums[TPL_BLK_8],  num_cases ) && passed;
+  passed = check_tplUnitSums<2>( cuTree.m_unitSums[TPL_BLK_16], num_cases ) && passed;
   return passed;
 }
 
@@ -9368,7 +9442,7 @@ static bool test_BvSearchOps()
 #endif // ENABLE_SIMD_OPT
 
 // CuTree::selectRefs: the references the CU tree analyses a picture with are the first entries of the encoder's lists,
-// taken from the pictures still available (MAX_INT: no reference); CuTree::isCodedAsIdr: the IDR pictures.
+// taken from the pictures still available (MAX_INT: no reference); GOPCfg::isCodedAsIdr: the IDR pictures.
 static bool test_CuTreeRefs()
 {
   struct Case
@@ -9438,7 +9512,7 @@ static bool test_CuTreeRefs()
     bool idrAbove0 = false;
     for( int i = 0; i < 3; i++ )
     {
-      if( CuTree::isCodedAsIdr( true, c.pocs[i], c.cra, c.poc0idr, idrAbove0 ) != c.idr[i] )
+      if( GOPCfg::isCodedAsIdr( true, c.pocs[i], c.cra, c.poc0idr, idrAbove0 ) != c.idr[i] )
       {
         printf( "CuTreeRefs isCodedAsIdr %s: POC %d, expected %d\n", c.name, c.pocs[i], c.idr[i] );
         passed = false;

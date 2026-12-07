@@ -1423,15 +1423,14 @@ void TCoeffOps::_initTCoeffOpsARM<NEON>()
   cpyCoeff4  = cpyCoeff_neon<4>;
   cpyCoeff8  = cpyCoeff_neon<8>;
   roundClip8 = roundClip_neon<8>;
+  cpyResi4   = cpyResi_neon<4>;
+  cpyResi8   = cpyResi_neon<8>;
 
   fastFwdCore_1D[ 0 ] = fastFwd1D_neon<4>;
   fastFwdCore_1D[ 1 ] = fastFwd1D_neon<8>;
   fastFwdCore_1D[ 2 ] = fastFwd1D_neon<16>;
   fastFwdCore_1D[ 3 ] = fastFwd1D_neon<32>;
   fastFwdCore_1D[ 4 ] = fastFwd1D_neon<64>;
-
-  cpyResi4   = cpyResi_neon<4>;
-  cpyResi8   = cpyResi_neon<8>;
 
   fastInvCore[ 0 ]    = fastInvCore_neon<4>;
   fastInvCore[ 1 ]    = fastInvCore_neon<8>;

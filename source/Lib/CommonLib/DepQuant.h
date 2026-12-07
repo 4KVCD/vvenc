@@ -288,20 +288,17 @@ namespace DQIntern
     int64_t           m_DistAdd;
     int64_t           m_DistStepAdd;
     int64_t           m_DistOrgFact;
-    // psy-rdoq (I-slice luma, see Quantizer::usesPsyRdoq): the block's distortion credit per qIdx unit (0: off)
-    int64_t           m_psyBonus = 0;
   };
 
   // The memo of Quantizer::initQuantBlock with no gValue. With the transform skip path excluded, the result depends
-  // only on the channel type, the block size, QP, lambda and the psy-rdoq strength acting on the block, and on values
-  // fixed for the sequence, and those five rarely change from one block of a size to the next. Log2( width ) +
-  // Log2( height ) is enough for the size: it gives the transform shift and whether the sqrt(2) adjustment applies.
+  // only on the channel type, the block size, QP and lambda, and on values fixed for the sequence, and those four rarely
+  // change from one block of a size to the next. Log2( width ) + Log2( height ) is enough for the size: it gives the transform
+  // shift and whether the sqrt(2) adjustment applies.
   struct QuantBlockMemo
   {
     struct Entry
     {
       double           lambda = 0;
-      double           psyRdoqStrength = 0;   // 0 where psy-rdoq does not act on the block
       int              qpDQ   = std::numeric_limits<int>::min();
       QuantBlockParams params;
     };
@@ -323,7 +320,6 @@ namespace DQIntern
     void   initQuantBlock  ( const TransformUnit& tu, const ComponentID compID, const QpParam& cQP, const double lambda, QuantBlockMemo& memo );
     void   dequantBlock    ( const TransformUnit& tu, const ComponentID compID, const QpParam& cQP, CoeffBuf& recCoeff, bool enableScalingLists, int* piDequantCoef, DequantCoeffsFunc dequant ) const;
     void   initQuantBlock  ( const TransformUnit& tu, const ComponentID compID, const QpParam& cQP, const double lambda, int gValue = -1 );
-    bool   preQuantCoeff   ( const TCoeff absCoeff, PQData *pqData, int quanCoeff ) const;
     TCoeff getLastThreshold() const { return m_thresLast; }
     TCoeff getSSbbThreshold() const { return m_thresSSbb; }
 
@@ -345,16 +341,10 @@ namespace DQIntern
       m_DistStepAdd = weight.stepAdd;
       m_DistOrgFact = weight.orgFact;
     }
-    void   setPsyRdoqStrength( double strength ) { m_psyRdoqStrength = strength; }
-    double getPsyRdoqStrength() const { return m_psyRdoqStrength; }
-    bool   usesPsyRdoq     ( const TransformUnit& tu, const ComponentID compID ) const;
-    // psy-rdoq's distortion credit of a level qIdx (in qIdx units) at a source amplitude of org16 / 16 qIdx units
-    int64_t psyCredit      ( int64_t qIdx, int64_t org16 ) const { return ( m_psyBonus * std::min<int64_t>( qIdx << 4, org16 ) ) >> 4; }
 
+    // quantization
     int               m_DqThrVal;
     int               m_SbbSkipThrVal;   // the sub-block skip limit in half quantization steps, 6 fractional bits (0: off)
-    // psy-rdoq's strength (0: off); where it acts, see usesPsyRdoq
-    double            m_psyRdoqStrength = 0.0;
   };
 
 #define RICEMAX 32
@@ -544,11 +534,6 @@ public:
   virtual void dequant( const TransformUnit& tu, CoeffBuf& dstCoeff, const ComponentID compID, const QpParam& cQP );
   
   virtual void init   ( int rdoq, bool useRDOQTS, int dqThrVal, int sbbSkipThrVal, bool keepHighBand );
-  // LevelLambda: the scale of the lambda in the luma level decisions
-  void setLevelLambdaScale( double scale ) { m_levelLambdaScale = scale; }
-  // psy-rdoq strength (0: off), see DQIntern::Quantizer::usesPsyRdoq
-  void setPsyRdoqStrength ( double strength ) { m_quant.setPsyRdoqStrength( strength ); }
-  double getPsyRdoqStrength() const { return m_quant.getPsyRdoqStrength(); }
 
 private:
   void    xQuantDQ          ( TransformUnit& tu, const CCoeffBuf& srcCoeff, const ComponentID compID, const QpParam& cQP, const double lambda, const Ctx& ctx, TCoeff& absSum, bool enableScalingLists, int* quantCoeff );
@@ -577,7 +562,6 @@ private:
   DQIntern::StateMem  m_state_curr;
   DQIntern::StateMem  m_state_skip;
   DQIntern::RateTablesMemo m_rateTablesMemo;   // after the trellis and state arrays: see RateTablesMemo
-  double              m_levelLambdaScale = 1.0;
   DQIntern::QuantBlockMemo m_quantBlockMemo;
   int                 m_firstScanIdx = 0;   // the scan position the current block's trellis starts at
   // the rate minima of xProvesAllZero, refreshed by it after the chroma tables were built; after the trellis members, so that they keep their offsets

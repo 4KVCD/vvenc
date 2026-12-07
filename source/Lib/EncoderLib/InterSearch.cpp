@@ -46,7 +46,7 @@ POSSIBILITY OF SUCH DAMAGE.
  */
 
 #include "InterSearch.h"
-#include "EncModeCtrl.h"
+#include "EncCuCaches.h"
 #include "EncLib.h"
 #include "CommonLib/CommonDef.h"
 #include "CommonLib/Rom.h"
@@ -187,7 +187,7 @@ static const bool s_doInterpQ[ 42 ][ 14 ] =
 const int BlkUniMvInfoBuffer::m_uniMvListMaxSize;
 
 InterSearch::InterSearch()
-  : m_modeCtrl                    (nullptr)
+  : m_blkInfoCache                (nullptr)
   , m_defaultCachedBvs            (nullptr)
   , m_pcEncCfg                    (nullptr)
   , m_pcTrQuant                   (nullptr)
@@ -215,35 +215,23 @@ InterSearch::~InterSearch()
   destroy();
 }
 
-// residual_coding, outside transform skip, changes only these contexts of its channel type and its transform skip flag. They lie back to
-// back (checked in InterSearch::init in debug builds).
-static CtxSet coeffCtxSpan()
+// copies the contexts a TU's residual of the channel type codes
+static void copyResidualCtx( Ctx& dst, const Ctx& src, const ChannelType chType )
 {
-  return CtxSet( Ctx::SigCoeffGroup[0].Offset, Ctx::LastY[1].Offset + Ctx::LastY[1].Size - Ctx::SigCoeffGroup[0].Offset );
-}
-
-static void saveCoeffCtx( Ctx& dst, const Ctx& src )
-{
-  dst = SubCtx( coeffCtxSpan(), src );
-  dst = SubCtx( Ctx::TransformSkipFlag, src );
-}
-
-void InterSearch::init( const VVEncCfg& encCfg, TrQuant* pTrQuant, RdCost* pRdCost, EncModeCtrl* pModeCtrl, CodingStructure **pSaveCS )
-{
-#if _DEBUG
-  for( const CtxSet* set : { &Ctx::SigCoeffGroup[1], &Ctx::SigFlag[0], &Ctx::SigFlag[1], &Ctx::SigFlag[2], &Ctx::SigFlag[3], &Ctx::SigFlag[4], &Ctx::SigFlag[5],
-                             &Ctx::ParFlag[0], &Ctx::ParFlag[1], &Ctx::GtxFlag[0], &Ctx::GtxFlag[1], &Ctx::GtxFlag[2], &Ctx::GtxFlag[3], &Ctx::LastX[0], &Ctx::LastX[1], &Ctx::LastY[0] } )
+  for( const CtxSet& set : Ctx::residualCodingSets( chType ) )
   {
-    CHECKD( set->Offset < coeffCtxSpan().Offset || set->Offset + set->Size > coeffCtxSpan().Offset + coeffCtxSpan().Size, "a coefficient context lies outside the span" );
+    dst = SubCtx( set, src );
   }
-#endif
+}
 
+void InterSearch::init( const VVEncCfg& encCfg, TrQuant* pTrQuant, RdCost* pRdCost, CacheBlkInfoCtrl* pBlkInfoCache, CodingStructure **pSaveCS )
+{
   InterPrediction::init( pRdCost, encCfg.m_internChromaFormat, encCfg.m_CTUSize, encCfg.m_ifpLines );
   m_numBVs                       = 0;
   m_pcEncCfg                     = &encCfg;
   m_pcTrQuant                    = pTrQuant;
   m_pcRdCost                     = pRdCost;
-  m_modeCtrl                     = pModeCtrl;
+  m_blkInfoCache                 = pBlkInfoCache;
   m_pSaveCS                      = pSaveCS;
 
   m_iSearchRange                    = encCfg.m_SearchRange;
@@ -422,7 +410,7 @@ void InterSearch::getBestSbt( CodingStructure* tempCS, CodingUnit* cu, uint8_t& 
     {
       int  slShift = 4 + std::min( Log2( cu->lwidth() * cu->lheight() ), 9 );
       assert( curPuSse != MAX_DISTORTION );
-      histBestSbt = m_modeCtrl->findBestSbt( cu->cs->area, (uint32_t)( curPuSse >> slShift ) );
+      histBestSbt = m_blkInfoCache->findBestSbt( cu->cs->area, (uint32_t)( curPuSse >> slShift ) );
       if( m_skipSbtAll && CU::isSbtMode( histBestSbt ) ) //special case, skip SBT when loading SBT
       {
         histBestSbt = 0; //try DCT2
@@ -1145,8 +1133,15 @@ Distortion InterSearch::xPatternRefinement( const CPelBuf* pcPatternKey,
   return uiDistBest;
 }
 
+// Film's single-reference factor: a uni-predicted motion cost x Essential's uni_psy_bias in percent
+// (product_coding_loop.c 1793-1795), for the uni / bi choice only; unset costs (MAX_UINT and above) stay unset
+static Distortion biasedUniPredCost( const Distortion cost, const int uniPredBias )
+{
+  return cost >= MAX_UINT ? cost : cost * uniPredBias / 100;
+}
+
 //! search of the best candidate for inter prediction
-bool InterSearch::predInterSearch(CodingUnit& cu, Partitioner& partitioner, double& bestCostInter)
+bool InterSearch::predInterSearch(CodingUnit& cu, Partitioner& partitioner, double& bestCostInter, const CodingUnit* bestCU)
 {
   PROFILER_SCOPE_AND_STAGE_EXT( 1, _TPROF, P_INTER_MVD_SEARCH, cu.cs, partitioner.chType );
   CodingStructure& cs = *cu.cs;
@@ -1553,7 +1548,7 @@ bool InterSearch::predInterSearch(CodingUnit& cu, Partitioner& partitioner, doub
 
         // The cost of a candidate pair (i, j) needs the list-A prediction of candidate i with its high-frequency buffer, and
         // the list-B prediction of candidate j. Each is made once: list B first (the last target candidate into the list's
-        // usual buffer m_tmpPredStorage, an earlier one into m_symStartPredB), then list A per i.
+        // buffer m_tmpPredStorage, an earlier one into m_symStartPredB), then list A per i.
         static_assert( AMVP_MAX_NUM_CANDS == 2, "m_symStartPredB holds the one list-B prediction before the last" );
         const int numCandCur = aacAMVPInfo[curRefList][refIdxCur].numCand;
         const int numCandTar = aacAMVPInfo[tarRefList][refIdxTar].numCand;
@@ -1741,7 +1736,13 @@ bool InterSearch::predInterSearch(CodingUnit& cu, Partitioner& partitioner, doub
     }
 
     uiLastModeTemp = uiLastMode;
-    if ( uiCostBi <= uiCost[0] && uiCostBi <= uiCost[1])
+    // film's single-reference factor: on a noisy picture bi-prediction competes with the uni-predicted costs x
+    // Essential's factor; the costs kept are the true ones
+    const int  uniPredBias = cu.cs->picture->uniPredBias;
+    const bool chooseBi    = uniPredBias == 100
+                               ? uiCostBi <= uiCost[0] && uiCostBi <= uiCost[1]
+                               : uiCostBi <= biasedUniPredCost( uiCost[0], uniPredBias ) && uiCostBi <= biasedUniPredCost( uiCost[1], uniPredBias );
+    if ( chooseBi )
     {
       bestCostInter = uiCostBi;
       uiLastMode = 2;
@@ -1786,7 +1787,7 @@ bool InterSearch::predInterSearch(CodingUnit& cu, Partitioner& partitioner, doub
     {
       cu.BcwIdx = BCW_DEFAULT; // Reset to default for the Non-NormalMC modes.
     }
-    uiHevcCost = (uiCostBi <= uiCost[0] && uiCostBi <= uiCost[1]) ? uiCostBi : ((uiCost[0] <= uiCost[1]) ? uiCost[0] : uiCost[1]);
+    uiHevcCost = chooseBi ? uiCostBi : ((uiCost[0] <= uiCost[1]) ? uiCost[0] : uiCost[1]);
     if (m_pcEncCfg->m_Affine > 2)
     {
       if (cu.slice->TLayer > 3)
@@ -1797,7 +1798,7 @@ bool InterSearch::predInterSearch(CodingUnit& cu, Partitioner& partitioner, doub
       {
         if( m_pcEncCfg->m_Affine >= 4 && cu.slice->TLayer >= 2 )
         {
-          checkAffine = m_modeCtrl->comprCUCtx->bestCU ? (checkAffine && m_modeCtrl->comprCUCtx->bestCU->affine) : checkAffine;
+          checkAffine = bestCU ? (checkAffine && bestCU->affine) : checkAffine;
         }
       }
     }
@@ -2230,7 +2231,7 @@ void InterSearch::xMotionEstimation(CodingUnit& cu, CPelUnitBuf& origBuf, RefPic
   cStruct.uiBestSad     = MAX_DISTORTION;
 
 
-  CodedCUInfo &relatedCU = m_modeCtrl->getBlkInfo( cu );
+  CodedCUInfo &relatedCU = m_blkInfoCache->getBlkInfo( cu );
 
   bool bQTBTMV = false;
   Mv cIntMv;
@@ -2972,23 +2973,9 @@ void InterSearch::xPatternSearchFracDIF(
 void InterSearch::xPredOtherListLuma( CodingUnit& cu, PelUnitBuf& pred, const RefPicList list )
 {
   const uint8_t mcControl = cu.mcControl;
-  cu.mcControl = 2;
+  cu.mcControl = CodingUnit::MCC_NO_CHROMA;
   motionCompensation( cu, pred, list );
   cu.mcControl = mcControl;
-}
-
-// The luma prediction of the symmetric MVD search for an already clipped MV. Not read in place with IFP and a fast inter
-// search mode below 2: there the affine bi-prediction search can skip its first prediction (an MV outside the IFP lines)
-// and then read a prediction buffer it did not write, so the buffer has to hold what this function would have written.
-CPelBuf InterSearch::xPredSymLuma( const CodingUnit& cu, const Picture* refPic, const Mv& mv, PelUnitBuf& predBuf )
-{
-  const bool bufferMayBeReadLater = m_pcEncCfg->m_ifpLines && m_pcEncCfg->m_fastInterSearchMode < VVENC_FASTINTERSEARCH_MODE2;
-  if( bufferMayBeReadLater )
-  {
-    xPredInterBlk( COMP_Y, cu, refPic, mv, predBuf, false, cu.slice->clpRngs[ COMP_Y ], false, false );
-    return predBuf.Y();
-  }
-  return xPredLumaReadOnly( cu, refPic, mv, predBuf );
 }
 
 // A luma prediction for an already clipped MV that the caller only reads. At an integer MV the prediction is a plain copy
@@ -3027,7 +3014,7 @@ CPelBuf InterSearch::xSymPred( const CodingUnit& cu, RefPicList refList, const M
   const Picture* refPic = cu.slice->getRefPic( refList, mvField.refIdx );
   Mv mv = mvField.mv;
   clipMv( mv, cu.lumaPos(), cu.lumaSize(), *cu.cs->pcv );
-  return xPredSymLuma( cu, refPic, mv, predStorage );
+  return xPredLumaReadOnly( cu, refPic, mv, predStorage );
 }
 
 // Twice the original minus the list-A prediction (removeHighFreq), into m_tmpStorageLCU: the target the list-B prediction is
@@ -3979,6 +3966,10 @@ void InterSearch::xEstimateInterResidualQT(CodingStructure &cs, Partitioner &par
           const CPelBuf& orgResi = orgResiBuf.get(compID);
 
           nonCoeffDist = m_pcRdCost->getDistPart(zeroBuf, orgResi, channelBitDepth, compID, DF_SSE); // initialized with zero residual distortion
+          if( m_pcRdCost->usePsyTuneDist() )   // the tunes' rules: without the residual the block is its prediction
+          {
+            nonCoeffDist = m_pcRdCost->getPsyTuneDist( nonCoeffDist, cu, compArea, cs.getOrgBuf( compArea ), cs.getPredBuf( compArea ) );
+          }
 
           if (!tu.noResidual)
           {
@@ -3991,10 +3982,6 @@ void InterSearch::xEstimateInterResidualQT(CodingStructure &cs, Partitioner &par
 
           nonCoeffFracBits = m_CABACEstimator->getEstFracBits();
           nonCoeffCost = m_pcRdCost->calcRdCost(nonCoeffFracBits, nonCoeffDist, !m_pcEncCfg->m_lumaLevelToDeltaQPEnabled);
-          if( m_pcRdCost->usePsy() && compID == COMP_Y )   // psy-rd: dropping the residual leaves the prediction's texture
-          {
-            nonCoeffCost += m_pcRdCost->calcRdCost( 0, xGetPsyOfPrediction( cs, compArea ) );
-          }
         }
 
         if ((puiZeroDist != NULL) && isFirstMode)
@@ -4035,11 +4022,11 @@ void InterSearch::xEstimateInterResidualQT(CodingStructure &cs, Partitioner &par
 
           m_pcTrQuant->invTransformNxN(tu, compID, resiBuf, cQP);
           currCompDist = m_pcRdCost->getDistPart(orgResi, resiBuf, channelBitDepth, compID, DF_SSE);
-          currCompCost = m_pcRdCost->calcRdCost(currCompFracBits, currCompDist, false);
-          if( m_pcRdCost->usePsy() && compID == COMP_Y )   // psy-rd: coding it keeps the texture of prediction + residual
+          if( m_pcRdCost->usePsyTuneDist() )   // the tunes' rules: of prediction + residual (luma and chroma)
           {
-            currCompCost += m_pcRdCost->calcRdCost( 0, m_pcRdCost->getPsyDistortion( *cs.picture, compArea, cs.getPredBuf( compArea ), resiBuf, channelBitDepth ) );
+            currCompDist = m_pcRdCost->getPsyTuneDist( currCompDist, cu, compArea, cs.getOrgBuf( compArea ), cs.getPredBuf( compArea ), resiBuf );
           }
+          currCompCost = m_pcRdCost->calcRdCost(currCompFracBits, currCompDist, false);
         }
         else if (transformMode > 0)
         {
@@ -4075,7 +4062,7 @@ void InterSearch::xEstimateInterResidualQT(CodingStructure &cs, Partitioner &par
             bestLumaResiBits = resiBits;
             if( currDepth == 0 && !cu.sbtInfo && currAbsSum > 0 )
             {
-              saveCoeffCtx( m_tuLumaCtx, m_CABACEstimator->getCtx() );
+              copyResidualCtx( m_tuLumaCtx, m_CABACEstimator->getCtx(), CH_L );
             }
           }
           if (transformMode != (nNumTransformCands - 1))
@@ -4260,6 +4247,11 @@ void InterSearch::xEstimateInterResidualQT(CodingStructure &cs, Partitioner &par
 
             currCompDistCb = m_pcRdCost->getDistPart(orgResiBuf.Cb(), cbResi, channelBitDepth, COMP_Cb, DF_SSE);
             currCompDistCr = m_pcRdCost->getDistPart(orgResiBuf.Cr(), crResi, channelBitDepth, COMP_Cr, DF_SSE);
+            if( m_pcRdCost->usePsyTuneDist() )   // the tunes' rules
+            {
+              currCompDistCb = m_pcRdCost->getPsyTuneDist( currCompDistCb, cu, cbArea, cs.getOrgBuf( cbArea ), cs.getPredBuf( cbArea ), cbResi );
+              currCompDistCr = m_pcRdCost->getPsyTuneDist( currCompDistCr, cu, crArea, cs.getOrgBuf( crArea ), cs.getPredBuf( crArea ), crResi );
+            }
             currCompCost = m_pcRdCost->calcRdCost(currCompFracBits, currCompDistCr + currCompDistCb, false);
           }
           else
@@ -4355,7 +4347,7 @@ void InterSearch::xEstimateInterResidualQT(CodingStructure &cs, Partitioner &par
     m_tuResiBitsValid = reuseLumaBits;
     if( reuseLumaBits )
     {
-      saveCoeffCtx( m_tuChromaCtx, m_CABACEstimator->getCtx() );
+      copyResidualCtx( m_tuChromaCtx, m_CABACEstimator->getCtx(), CH_C );
     }
 
     csFull->fracBits += m_CABACEstimator->getEstFracBits();
@@ -4433,23 +4425,20 @@ void InterSearch::xEstimateInterResidualQT(CodingStructure &cs, Partitioner &par
   }
 }
 
-// psy-rd of the luma prediction alone over an area of the CU (its residual dropped). Over the whole CU the TU search
-// asks for it where one TU covers the CU, and encodeResAndCalcRdInterCU after the search: the value is kept
-// (m_psyPredDistCU, set before the search from the caller's measurement or cleared). The prediction does not change.
-Distortion InterSearch::xGetPsyOfPrediction( const CodingStructure &cs, const CompArea &area )
+// The tunes' rules: the distortion of a component of the CU's final reconstruction from its SSE: the TX-bias
+// factors, and the AC-bias term transform block by transform block, as the search of the residual measured it
+Distortion InterSearch::xPsyTuneDistOfReco( const CodingStructure &cs, const CodingUnit &cu, const ComponentID compID, Distortion sse ) const
 {
-  const bool wholeCU = area == cs.area.Y();
-  if( wholeCU && m_psyPredDistCUKnown )
+  Distortion dist = m_pcRdCost->scaleTxBias( sse, cu, cs.area.blocks[compID] );
+  for( const TransformUnit* tu : cs.tus )
   {
-    return m_psyPredDistCU;
+    const CompArea& blk = tu->blocks[compID];
+    if( blk.valid() )
+    {
+      dist += m_pcRdCost->getAcBiasDist( *cs.picture, blk, cs.getOrgBuf( blk ), cs.getRecoBuf( blk ) );
+    }
   }
-  const Distortion psy = m_pcRdCost->getPsyDistortion( *cs.picture, area, cs.getPredBuf( area ), cs.sps->bitDepths[CH_L] );
-  if( wholeCU )
-  {
-    m_psyPredDistCU      = psy;
-    m_psyPredDistCUKnown = true;
-  }
-  return psy;
+  return dist;
 }
 
 void InterSearch::encodeResAndCalcRdInterCU(CodingStructure &cs, Partitioner &partitioner, const bool skipResidual, const double bestCost )
@@ -4468,8 +4457,6 @@ void InterSearch::encodeResAndCalcRdInterCU(CodingStructure &cs, Partitioner &pa
   const ChromaFormat format      = cs.area.chromaFormat;;
   const int  numValidComponents  = getNumberValidComponents(format);
   const SPS &sps                 = *cs.sps;
-  const int64_t psyPredDiff      = m_psyPredDiffGiven;   // for this call only (setPsyPredDiff)
-  m_psyPredDiffGiven             = -1;
 
   if( skipResidual ) //  No residual coding : SKIP mode
   {
@@ -4492,7 +4479,8 @@ void InterSearch::encodeResAndCalcRdInterCU(CodingStructure &cs, Partitioner &pa
       CPelBuf reco = cs.getRecoBuf (compID);
       CPelBuf org  = cs.getOrgBuf  (compID);
 
-      distortion  += m_pcRdCost->getDistPart( org, reco, sps.bitDepths[ toChannelType( compID ) ], compID, DF_SSE );
+      const Distortion sse = m_pcRdCost->getDistPart( org, reco, sps.bitDepths[ toChannelType( compID ) ], compID, DF_SSE );
+      distortion  += m_pcRdCost->usePsyTuneDist() ? xPsyTuneDistOfReco( cs, cu, compID, sse ) : sse;
     }
 
     CodingUnit& cu = *cs.getCU(partitioner.chType, TREE_D);
@@ -4500,13 +4488,6 @@ void InterSearch::encodeResAndCalcRdInterCU(CodingStructure &cs, Partitioner &pa
     m_CABACEstimator->cu_skip_flag  ( cu );
     m_CABACEstimator->merge_data(cu);
     cs.fracBits = m_CABACEstimator->getEstFracBits();
-    // psy-rd: in cs.dist, so that it survives EncCu's cost recomputations and adds up over split CUs; the reconstruction
-    // is the prediction, which the caller may have measured
-    if( m_pcRdCost->usePsy() && luma )
-    {
-      distortion += psyPredDiff >= 0 ? m_pcRdCost->getPsyDistortion( psyPredDiff )
-                                     : m_pcRdCost->getPsyDistortion( *cs.picture, cs.area.Y(), cs.getRecoBuf( COMP_Y ), sps.bitDepths[CH_L] );
-    }
     cs.dist     = distortion;
     cs.cost     = m_pcRdCost->calcRdCost(cs.fracBits, cs.dist);
 
@@ -4528,12 +4509,7 @@ void InterSearch::encodeResAndCalcRdInterCU(CodingStructure &cs, Partitioner &pa
 
   const TempCtx ctxStart( m_CtxCache, m_CABACEstimator->getCtx() );
 
-  m_tuResiBitsValid    = false;
-  m_psyPredDistCUKnown = psyPredDiff >= 0;
-  if( m_psyPredDistCUKnown )
-  {
-    m_psyPredDistCU = m_pcRdCost->getPsyDistortion( psyPredDiff );
-  }
+  m_tuResiBitsValid = false;
   xEstimateInterResidualQT(cs, partitioner, ctxStart, &zeroDistortion );
   TransformUnit& firstTU = *cs.getTU( partitioner.chType );
 
@@ -4553,29 +4529,7 @@ void InterSearch::encodeResAndCalcRdInterCU(CodingStructure &cs, Partitioner &pa
   // If a block full of 0's is efficient, then just use 0's.
   // The costs at this point do not include header bits.
 
-  double     psyCostResidual = 0, psyCostZero = 0;   // psy-rd: the texture each choice keeps
-  Distortion psyDistResidual = 0, psyDistZero = 0;
-  const bool psyChoice = m_pcRdCost->usePsy() && luma && cu.rootCbf;
-  if( psyChoice )
-  {
-    // the search leaves the luma residual of blocks with a zero cbf uncleared: clear it here, as the final
-    // reconstruction below does, so that those blocks reconstruct to the prediction
-    for( const TransformUnit* tu : cs.tus )
-    {
-      if( tu->blocks[COMP_Y].valid() && !TU::getCbf( *tu, COMP_Y ) )
-      {
-        cs.getResiBuf( tu->blocks[COMP_Y] ).fill( 0 );
-      }
-    }
-    PelBuf tmpReco = cs.getRecoBuf( COMP_Y );   // overwritten below by the final reconstruction anyway
-    tmpReco.reconstruct( cs.getPredBuf( COMP_Y ), cs.getResiBuf( COMP_Y ), cs.slice->clpRngs[COMP_Y] );
-    psyDistResidual = m_pcRdCost->getPsyDistortion( *cs.picture, cs.area.Y(), tmpReco, sps.bitDepths[CH_L] );
-    psyDistZero     = xGetPsyOfPrediction( cs, cs.area.Y() );
-    psyCostResidual = m_pcRdCost->calcRdCost( 0, psyDistResidual );
-    psyCostZero     = m_pcRdCost->calcRdCost( 0, psyDistZero );
-  }
-
-  if (zeroCost + psyCostZero < cs.cost + psyCostResidual || !cu.rootCbf)
+  if (zeroCost < cs.cost || !cu.rootCbf)
   {
     cu.sbtInfo = 0;
     cu.rootCbf = false;
@@ -4648,17 +4602,10 @@ void InterSearch::encodeResAndCalcRdInterCU(CodingStructure &cs, Partitioner &pa
     CPelBuf reco = cs.getRecoBuf (compID);
     CPelBuf org  = cs.getOrgBuf  (compID);
 
-    finalDistortion += m_pcRdCost->getDistPart( org, reco, sps.bitDepths[toChannelType(compID)], compID, DF_SSE );
+    const Distortion sse = m_pcRdCost->getDistPart( org, reco, sps.bitDepths[toChannelType(compID)], compID, DF_SSE );
+    finalDistortion += m_pcRdCost->usePsyTuneDist() ? xPsyTuneDistOfReco( cs, cu, compID, sse ) : sse;
   }
 
-  if( psyChoice )   // the final luma reconstruction is the one the choice measured: the prediction, or tmpReco
-  {
-    finalDistortion += cu.rootCbf ? psyDistResidual : psyDistZero;
-  }
-  else if( m_pcRdCost->usePsy() && luma )   // psy-rd: see the skip path above; without a residual the reconstruction is the prediction
-  {
-    finalDistortion += xGetPsyOfPrediction( cs, cs.area.Y() );
-  }
   cs.dist     = finalDistortion;
   cs.fracBits = finalFracBits;
   cs.cost     = m_pcRdCost->calcRdCost(cs.fracBits, cs.dist);
@@ -4675,17 +4622,11 @@ void InterSearch::encodeResAndCalcRdInterCU(CodingStructure &cs, Partitioner &pa
       Ctx& ctx = m_CABACEstimator->getCtx();
       if( chromaCbf )
       {
-        ctx = SubCtx( coeffCtxSpan(), m_tuChromaCtx );
-        ctx = SubCtx( CtxSet( Ctx::TransformSkipFlag.Offset + 1, 1 ), m_tuChromaCtx );
+        copyResidualCtx( ctx, m_tuChromaCtx, CH_C );
       }
       if( TU::getCbf( firstTU, COMP_Y ) )
       {
-        // luma's sets: SigFlag and GtxFlag take turns between the channel types (luma at the even indices), the others are [ ChannelType ]
-        for( const CtxSet* set : { &Ctx::SigCoeffGroup[0], &Ctx::SigFlag[0], &Ctx::SigFlag[2], &Ctx::SigFlag[4], &Ctx::ParFlag[0], &Ctx::GtxFlag[0], &Ctx::GtxFlag[2], &Ctx::LastX[0], &Ctx::LastY[0] } )
-        {
-          ctx = SubCtx( *set, m_tuLumaCtx );
-        }
-        ctx = SubCtx( CtxSet( Ctx::TransformSkipFlag.Offset, 1 ), m_tuLumaCtx );
+        copyResidualCtx( ctx, m_tuLumaCtx, CH_L );
       }
     }
     else
@@ -4834,7 +4775,7 @@ void InterSearch::xSymMvdCheckBestMvp(
   const Picture* picRefA = cu.slice->getRefPic(curRefList, cCurMvField.refIdx);
   Mv mvA = cCurMvField.mv;
   xClipMvSearch( mvA, cu.lumaPos(), cu.lumaSize(), *cu.cs->pcv, m_ifpLines );
-  const CPelBuf predBufA = xPredSymLuma( cu, picRefA, mvA, predStorageA );
+  const CPelBuf predBufA = xPredLumaReadOnly( cu, picRefA, mvA, predStorageA );
 
   bufTmp = m_tmpStorageLCU.getCompactBuf( cu );
   bufTmp.Y().removeHighFreq( origBuf.Y(), predBufA, m_pcEncCfg->m_bClipForBiPredMeEnabled, cu.slice->clpRngs[ COMP_Y ]/*, getBcwWeight( cu.BcwIdx, tarRefList )*/ );
@@ -4859,7 +4800,7 @@ void InterSearch::xSymMvdCheckBestMvp(
       const Picture* picRefB = cu.slice->getRefPic(tarRefList, cTarMvField.refIdx);
       Mv mvB = cTarMvField.mv;
       xClipMvSearch( mvB, cu.lumaPos(), cu.lumaSize(), *cu.cs->pcv, m_ifpLines );
-      const CPelBuf predBufB = xPredSymLuma( cu, picRefB, mvB, predStorageB );
+      const CPelBuf predBufB = xPredLumaReadOnly( cu, picRefB, mvB, predStorageB );
 
       // calc distortion
       cost = ( Distortion ) floor( fWeight * ( double ) m_pcRdCost->getDistPart( bufTmp.Y(), predBufB, cu.cs->sps->bitDepths[ CH_L ], COMP_Y, DF_HAD ) );
@@ -5352,6 +5293,9 @@ void InterSearch::xPredAffineInterSearch( CodingUnit& cu,
         iNumIter = 1;
       }
 
+      // whether m_tmpPredStorage holds the prediction of the list not searched: made before the first iteration that runs,
+      // then by the iteration before ("MC for next iter")
+      bool otherListPredicted = false;
       for (int iIter = 0; iIter < iNumIter; iIter++)
       {
         // Set RefList
@@ -5372,13 +5316,18 @@ void InterSearch::xPredAffineInterSearch( CodingUnit& cu,
           iRefList = 0;
         }
 
-        // First iterate, get prediction block of opposite direction
-        if (iIter == 0 && !slice.picHeader->mvdL1Zero)
+        // First iterate, get prediction block of opposite direction; with IFP, in a later iteration when its MVs were out of
+        // range so far (the uni-prediction MVs: the iterations before changed nothing)
+        if (!otherListPredicted && !slice.picHeader->mvdL1Zero)
         {
           if( m_pcEncCfg->m_ifpLines && !xIsAffineMvInRangeFPP( cu, aacMv[1 - iRefList], m_pcEncCfg->m_ifpLines ) )
           {
             continue;
           }
+#if DEBUG_EXTRA_CHECKS
+          CHECK( iRefIdxBi[1 - iRefList] != iRefIdx[1 - iRefList] || ::memcmp( cMvBi[1 - iRefList], aacMv[1 - iRefList], sizeof( Mv ) * 3 ),
+                 "the other list's bi MVs must still be its uni MVs" );
+#endif
 
           CU::setAllAffineMv(cu, aacMv[1 - iRefList][0], aacMv[1 - iRefList][1], aacMv[1 - iRefList][2], RefPicList(1 - iRefList));
           cu.refIdx[1 - iRefList] = iRefIdx[1 - iRefList];
@@ -5386,6 +5335,7 @@ void InterSearch::xPredAffineInterSearch( CodingUnit& cu,
           PelUnitBuf predBufTmp = m_tmpPredStorage[1 - iRefList].getCompactBuf( cu );
           xPredOtherListLuma( cu, predBufTmp, RefPicList(1 - iRefList) );
         }
+        otherListPredicted = true;
 
         RefPicList refPicList = (iRefList ? REF_PIC_LIST_1 : REF_PIC_LIST_0);
 
@@ -5497,8 +5447,12 @@ void InterSearch::xPredAffineInterSearch( CodingUnit& cu,
     uiCost[0] = uiCost[1] = MAX_UINT;
   }
 
-  // Affine ME result set
-  if (uiCostBi <= uiCost[0] && uiCostBi <= uiCost[1]) // Bi
+  // Affine ME result set; film's single-reference factor: the uni-predicted costs x Essential's factor in the choice
+  const int  uniPredBias = cu.cs->picture->uniPredBias;
+  const bool chooseBi    = uniPredBias == 100
+                             ? uiCostBi <= uiCost[0] && uiCostBi <= uiCost[1]
+                             : uiCostBi <= biasedUniPredCost( uiCost[0], uniPredBias ) && uiCostBi <= biasedUniPredCost( uiCost[1], uniPredBias );
+  if (chooseBi) // Bi
   {
     lastMode = 2;
     affineCost = uiCostBi;
@@ -5586,12 +5540,17 @@ Distortion InterSearch::xGetAffineTemplateCost(CodingUnit& cu, CPelUnitBuf& orig
     return MAX_DISTORTION>>1;  
   }
 
-  // What the prediction depends on besides the reference picture and the MVs.
-  const int predSettings = cu.affineType | int( cu.interDir == 3 ) << 1 | int( m_isBi ) << 2 | int( m_skipPROF ) << 3 | int( m_encOnly ) << 4;
+  const int predSettings = xAffinePredSettings( cu );
   const int mvNum        = cu.affineType == AFFINEMODEL_6PARAM ? 3 : 2;
   Distortion dist = 0;
   m_affineTemplateDists.startCu( cu.cs->picture, cu.slice->poc, cu.Y() );
-  if( !m_affineTemplateDists.find( picRef, mv, mvNum, predSettings, dist ) )
+  if( m_affineTemplateDists.find( picRef, mv, mvNum, predSettings, dist ) )
+  {
+#if DEBUG_EXTRA_CHECKS
+    xCheckAffineDist( cu, picRef, mv, refPicList, origBuf.Y(), dist );
+#endif
+  }
+  else
   {
     xPredAffineBlk(COMP_Y, cu, picRef, mv, predBuf, false, cu.slice->clpRngs[COMP_Y], refPicList);
 
@@ -5604,6 +5563,26 @@ Distortion InterSearch::xGetAffineTemplateCost(CodingUnit& cu, CPelUnitBuf& orig
   DTRACE(g_trace_ctx, D_COMMON, " (%d) affineTemplateCost=%d\n", DTRACE_GET_COUNTER(g_trace_ctx, D_COMMON), uiCost);
   return uiCost;
 }
+
+// What an affine luma prediction depends on besides the reference picture and the MVs: the key of the affine caches
+// (m_affineTemplateDists, m_affineMeResults).
+int InterSearch::xAffinePredSettings( const CodingUnit& cu ) const
+{
+  return cu.affineType | int( cu.interDir == 3 ) << 1 | int( m_isBi ) << 2 | int( m_skipPROF ) << 3 | int( m_encOnly ) << 4;
+}
+
+#if DEBUG_EXTRA_CHECKS
+// A cached distortion of an affine prediction must be the one the prediction gives (the cache key covers its inputs).
+void InterSearch::xCheckAffineDist( CodingUnit& cu, const Picture* refPic, const Mv* mv, RefPicList refPicList, const CPelBuf& target, Distortion dist )
+{
+  PelStorage pred;
+  pred.create( cu.chromaFormat, Area( 0, 0, cu.lwidth(), cu.lheight() ) );
+  PelUnitBuf predBuf = pred;
+  xPredAffineBlk( COMP_Y, cu, refPic, mv, predBuf, false, cu.slice->clpRngs[COMP_Y], refPicList );
+  CHECK( dist != m_pcRdCost->getDistPart( target, predBuf.Y(), cu.cs->sps->bitDepths[CH_L], COMP_Y, DF_HAD ),
+         "a cached affine distortion differs from the prediction's" );
+}
+#endif
 
 void solveEqual(double** dEqualCoeff, int iOrder, double* dAffinePara)
 {
@@ -5860,23 +5839,17 @@ void InterSearch::xAffineMotionEstimation(CodingUnit& cu,
   Distortion uiCostBest = MAX_DISTORTION;
   uint32_t uiBitsBest = 0;
 
-  // Skip refinement tests of control-point MVs this search already tested. Not with IFP: there, when the start MV is
-  // out of range, the gradient below reads the prediction buffer left by the previous search, whose last test a skip
-  // would change.
-  const bool skipRepeatedTests = !m_pcEncCfg->m_ifpLines;
+  // the control-point MVs this search tested: refinement tests of them are skipped
   AffineCpmvTestedSet testedMvs( mvNum );
 
-  // Read back what searches of this block found at MVs they tested. Not with IFP: a result read back leaves predBuf
-  // unwritten, and with IFP the gradient below can read predBuf left by the previous search (when the start MV is out
-  // of range, as above), which would then hold the prediction of other MVs than the ones being looked at. Not at Affine
-  // levels above 3 either, which come back to almost no MVs. The prediction is made only when a gradient step needs it:
-  // predIsCurrent says predBuf holds the MVs being looked at.
-  const bool useResults = skipRepeatedTests && m_pcEncCfg->m_Affine <= 3;
+  // Read back what searches of this block found at MVs they tested. Not at Affine levels above 3, which come back to
+  // almost no MVs. A result read back leaves predBuf unwritten: the prediction is made only when a gradient step needs
+  // it. predIsCurrent says predBuf holds the prediction of the MVs being looked at (acMvTemp).
+  const bool useResults = m_pcEncCfg->m_Affine <= 3;
   if( useResults )
   {
-    // the prediction settings as in xGetAffineTemplateCost, then the list and whether the target is the bi one
-    const int settings = cu.affineType | int( cu.interDir == 3 ) << 1 | int( m_isBi ) << 2 | int( m_skipPROF ) << 3 | int( m_encOnly ) << 4
-                       | int( refPicList ) << 5 | int( bBi ) << 6;
+    // the prediction settings, then the list and whether the target is the bi one
+    const int settings = xAffinePredSettings( cu ) | int( refPicList ) << 5 | int( bBi ) << 6;
     const int otherList = 1 - int( refPicList );
     m_affineMeResults.startSearch( cu.cs->picture, cu.slice->poc, refPic, cu.Y(), settings, bBi ? cu.refIdx[otherList] : 0, bBi ? cu.mv[otherList] : nullptr, mvNum );
   }
@@ -5886,6 +5859,9 @@ void InterSearch::xAffineMotionEstimation(CodingUnit& cu,
     Distortion dist = 0;
     if( useResults && m_affineMeResults.findDist( mv, dist ) )
     {
+#if DEBUG_EXTRA_CHECKS
+      xCheckAffineDist( cu, refPic, mv, refPicList, pBuf->Y(), dist );
+#endif
       predIsCurrent = false;
       return dist;
     }
@@ -5918,10 +5894,7 @@ void InterSearch::xAffineMotionEstimation(CodingUnit& cu,
   {
     // get error
     uiCostBest = predDist( acMvTemp );
-    if( skipRepeatedTests )
-    {
-      testedMvs.record( acMvTemp );
-    }
+    testedMvs.record( acMvTemp );
 
     // get cost with mv
     m_pcRdCost->setCostScale(0);
@@ -5959,11 +5932,23 @@ void InterSearch::xAffineMotionEstimation(CodingUnit& cu,
     *                         use gradient to update mv
     *********************************************************************************/
     double dAffinePara[6];
-    if( !useResults || !m_affineMeResults.findStep( acMvTemp, dAffinePara, affineParaNum ) )
+    const bool stepKnown = useResults && m_affineMeResults.findStep( acMvTemp, dAffinePara, affineParaNum );
+#if DEBUG_EXTRA_CHECKS
+    // a step read back must be the one the gradient gives: the extra checks compute it anyway
+    double knownPara[6];
+    std::copy_n( dAffinePara, stepKnown ? affineParaNum : 0, knownPara );
+#endif
+    if( !stepKnown || DEBUG_EXTRA_CHECKS )
     {
-      if( useResults && !predIsCurrent )
+      if( !predIsCurrent )
       {
+        // with IFP, MVs out of range have no prediction (the start MVs, or a step's): no gradient to follow
+        if( m_pcEncCfg->m_ifpLines && !xIsAffineMvInRangeFPP( cu, acMvTemp, m_pcEncCfg->m_ifpLines ) )
+        {
+          break;
+        }
         xPredAffineBlk(COMP_Y, cu, refPic, acMvTemp, predBuf, false, cu.slice->clpRngs[COMP_Y], refPicList);
+        predIsCurrent = true;
       }
       // get Error Matrix
       PelBuf( piError, width, height ).subtract( pBuf->Y(), predBuf.Y() );
@@ -5998,11 +5983,14 @@ void InterSearch::xAffineMotionEstimation(CodingUnit& cu,
       }
 
       solveEqual(pdEqualCoeff, affineParaNum, dAffinePara);
-      if( useResults )
+      if( useResults && !stepKnown )
       {
         m_affineMeResults.addStep( acMvTemp, dAffinePara, affineParaNum );
       }
     }
+#if DEBUG_EXTRA_CHECKS
+    CHECK( stepKnown && !std::equal( knownPara, knownPara + affineParaNum, dAffinePara ), "a cached affine gradient step differs from the gradient's" );
+#endif
 
     double dDeltaMv[6];
     Mv acDeltaMv[3];
@@ -6064,37 +6052,29 @@ void InterSearch::xAffineMotionEstimation(CodingUnit& cu,
 
       clipMv(acMvTemp[i], cu.lumaPos(), cu.lumaSize(), *cu.cs->pcv);
     }
+    predIsCurrent = false;
 
-    if( skipRepeatedTests )
+    // Back on MVs this loop already stood on: the step they gave is fixed by them, so from here it only repeats steps, and
+    // none of those can beat uiCostBest.
+    bool repeated = false;
+    for( int prevIter = 0; prevIter <= iter && !repeated; prevIter++ )
     {
-      // Back on MVs this loop already stood on: the step they gave is fixed by them, so from here it only repeats steps, and
-      // none of those can beat uiCostBest. The last of them would leave RdCost's MV predictor as xCalcAffineMVBits does here.
-      int repeatOf = -1;
-      for( int prevIter = 0; prevIter <= iter && repeatOf < 0; prevIter++ )
+      repeated = true;
+      for( int i = 0; i < mvNum; i++ )
       {
-        bool isSame = true;
-        for( int i = 0; i < mvNum; i++ )
-        {
-          isSame = isSame && prevIterMv[prevIter][i] == acMvTemp[i];
-        }
-        repeatOf = isSame ? prevIter : -1;
+        repeated = repeated && prevIterMv[prevIter][i] == acMvTemp[i];
       }
-      if( repeatOf >= 0 )
-      {
-        const int lastRepeat = m_pcEncCfg->m_Affine > 1 ? repeatOf : repeatOf + ( iIterTime - 1 - iter ) % ( iter + 1 - repeatOf );
-        xCalcAffineMVBits( cu, prevIterMv[lastRepeat], acMvPred );
-        break;
-      }
+    }
+    if( repeated )
+    {
+      break;
     }
 
     if( !m_pcEncCfg->m_ifpLines || xIsAffineMvInRangeFPP( cu, acMvTemp, m_pcEncCfg->m_ifpLines ) )
     {
       // get error
       Distortion uiCostTemp = predDist( acMvTemp );
-      if( skipRepeatedTests )
-      {
-        testedMvs.record( acMvTemp );
-      }
+      testedMvs.record( acMvTemp );
       DTRACE(g_trace_ctx, D_COMMON, " (%d) uiCostTemp=%d\n", DTRACE_GET_COUNTER(g_trace_ctx, D_COMMON), uiCostTemp);
 
       // get cost with mv
@@ -6122,11 +6102,9 @@ void InterSearch::xAffineMotionEstimation(CodingUnit& cu,
   {
     if( !m_pcEncCfg->m_ifpLines || xIsAffineMvInRangeFPP( cu, ctrlPtMv, m_pcEncCfg->m_ifpLines ) )
     {
-      if( skipRepeatedTests && testedMvs.testedBefore( ctrlPtMv ) )
+      if( testedMvs.testedBefore( ctrlPtMv ) )
       {
-        // cannot beat uiCostBest; xCalcAffineMVBits still runs: it leaves RdCost's MV predictor as the test would
-        xCalcAffineMVBits( cu, ctrlPtMv, acMvPred );
-        return;
+        return;   // cannot beat uiCostBest
       }
       // get error
       Distortion costTemp = predDist( ctrlPtMv );
@@ -6220,11 +6198,9 @@ void InterSearch::xAffineMotionEstimation(CodingUnit& cu,
 
             if( !m_pcEncCfg->m_ifpLines || xIsAffineMvInRangeFPP( cu, acMvTemp, m_pcEncCfg->m_ifpLines ) )
             {
-              if( skipRepeatedTests && testedMvs.testedBefore( acMvTemp ) )
+              if( testedMvs.testedBefore( acMvTemp ) )
               {
-                // cannot beat uiCostBest; xCalcAffineMVBits still runs: it sets RdCost's MV predictor as the test would
-                xCalcAffineMVBits( cu, acMvTemp, acMvPred );
-                continue;
+                continue;   // cannot beat uiCostBest
               }
               Distortion costTemp = predDist( acMvTemp );
               uint32_t bitsTemp = ruiBits;

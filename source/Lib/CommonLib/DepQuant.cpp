@@ -772,30 +772,6 @@ namespace DQIntern
     m_DistAdd                   = (int64_t(1) << m_DistShift) >> 1;
     m_DistStepAdd               = ((m_DistShift+m_QShift)>=64 ? (int64_t)( nomDistFactor * pow(2,m_DistShift+m_QShift) + .5 ) : (int64_t)( nomDistFactor * double(int64_t(1)<<(m_DistShift+m_QShift)) + .5 ));
     m_DistOrgFact               = (int64_t)( nomDistFactor * double(int64_t(1)<<(m_DistShift+1       )) + .5 );
-    m_psyBonus                  = 0;
-    if( usesPsyRdoq( tu, compID ) )
-    {
-      // psy-rdoq (as x265's psy-rdoq, which lowers a level's cost in proportion to its energy): every non-DC level is
-      // credited psi x sqrt( D1 x 2^15 ) per qIdx unit, D1 = the distortion cost of qIdx 1 at a zero coefficient; the
-      // credit stops at the source coefficient's amplitude (DepQuant::xDecide), so the grain's energy survives the
-      // quantization without levels above the source
-      const double d1 = double( ( m_DistStepAdd + m_DistAdd ) >> m_DistShift );
-      if( d1 > 0.0 )
-      {
-        m_psyBonus = (int64_t) ( m_psyRdoqStrength * std::sqrt( d1 * double( 1 << 15 ) ) + 0.5 );
-        // the zero / one crossover moves down by bonus / ( 2 D1 ) qIdx units: lower the last-position threshold with it
-        const double shiftQIdx = double( m_psyBonus ) / ( 2.0 * d1 );
-        const double thres     = double( m_thresLast ) - shiftQIdx * double( int64_t( 1 ) << ( m_QShift + 2 ) );
-        m_thresLast            = TCoeff( std::max( 1.0, thres ) );
-      }
-    }
-  }
-
-  // psy-rdoq acts on the luma of I slices only, not on transform skip: there it gives the I picture back the grain energy
-  // its inter neighbours keep (less pulsing at each I picture); in all slices it added flicker and lost top-band energy
-  bool Quantizer::usesPsyRdoq( const TransformUnit& tu, const ComponentID compID ) const
-  {
-    return m_psyRdoqStrength > 0.0 && isLuma( compID ) && tu.mtsIdx[ compID ] != MTS_SKIP && tu.cs->slice->isIntra();
   }
 
   void Quantizer::initQuantBlock( const TransformUnit& tu, const ComponentID compID, const QpParam& cQP, const double lambda, QuantBlockMemo& memo )
@@ -805,10 +781,7 @@ namespace DQIntern
     const int       qpDQ = cQP.Qp( false ) + 1;
     const CompArea& area = tu.blocks[compID];
     QuantBlockMemo::Entry& kept = memo.entry[toChannelType( compID )][Log2( area.width ) + Log2( area.height )];
-    // psy-rdoq changes the parameters where it acts (I-slice luma), and its strength changes from picture to picture
-    // and within a block (TrQuant::requantLumaWithoutPsyRdoq)
-    const double psyRdoqStrength = usesPsyRdoq( tu, compID ) ? m_psyRdoqStrength : 0.0;
-    if( kept.qpDQ == qpDQ && kept.lambda == lambda && kept.psyRdoqStrength == psyRdoqStrength )
+    if( kept.qpDQ == qpDQ && kept.lambda == lambda )
     {
       static_cast<QuantBlockParams&>( *this ) = kept.params;
       return;
@@ -817,7 +790,6 @@ namespace DQIntern
     m_thresDefault = TCoeff( m_thresLast / ( TCoeff( m_QScale ) << 2 ) );
     kept.qpDQ      = qpDQ;
     kept.lambda    = lambda;
-    kept.psyRdoqStrength = psyRdoqStrength;
     kept.params    = *this;
   }
 
@@ -880,49 +852,6 @@ namespace DQIntern
     const int         invQScale             = g_invQuantScales[needsSqrt2ScaleAdjustment?1:0][ qpRem ];
     //----- dequant coefficients -----
     dequant( qCoeff, tCoeff, scan, lastScanIdx, area.width, area.height, shift, invQScale, enableScalingLists ? piDequantCoef : nullptr, minTCoeff, maxTCoeff );
-  }
-
-  bool Quantizer::preQuantCoeff( const TCoeff absCoeff, PQData* pqData, int quanCoeff ) const
-  {
-    int64_t scaledOrg = int64_t( absCoeff ) * quanCoeff;
-    TCoeff  qIdx      = TCoeff( ( scaledOrg + m_QAdd ) >> m_QShift );
-
-    if( qIdx < 0 )
-    {
-      int64_t scaledAdd = m_DistStepAdd - scaledOrg * m_DistOrgFact;
-      PQData& pq_a      = pqData[1];
-      PQData& pq_b      = pqData[2];
-
-      pq_a.deltaDist    = ( ( scaledAdd + 0 * m_DistStepAdd ) * 1 + m_DistAdd ) >> m_DistShift;
-      pq_a.absLevel     = 1;
-
-      pq_b.deltaDist    = ( ( scaledAdd + 1 * m_DistStepAdd ) * 2 + m_DistAdd ) >> m_DistShift;
-      pq_b.absLevel     = 1;
-      
-      return true;
-    }
-     
-    qIdx              = std::max<TCoeff>( 1, std::min<TCoeff>( m_maxQIdx, qIdx ) );
-    int64_t scaledAdd = qIdx * m_DistStepAdd - scaledOrg * m_DistOrgFact;
-
-    PQData& pq_a      = pqData[( qIdx + 0 ) & 3];
-    PQData& pq_b      = pqData[( qIdx + 1 ) & 3];
-    PQData& pq_c      = pqData[( qIdx + 2 ) & 3];
-    PQData& pq_d      = pqData[( qIdx + 3 ) & 3];
-
-    pq_a.deltaDist    = ( ( scaledAdd + 0 * m_DistStepAdd ) * ( qIdx + 0 ) + m_DistAdd ) >> m_DistShift;
-    pq_a.absLevel     = ( qIdx + 1 ) >> 1;
-
-    pq_b.deltaDist    = ( ( scaledAdd + 1 * m_DistStepAdd ) * ( qIdx + 1 ) + m_DistAdd ) >> m_DistShift;
-    pq_b.absLevel     = ( qIdx + 2 ) >> 1;
-
-    pq_c.deltaDist    = ( ( scaledAdd + 2 * m_DistStepAdd ) * ( qIdx + 2 ) + m_DistAdd ) >> m_DistShift;
-    pq_c.absLevel     = ( qIdx + 3 ) >> 1;
-
-    pq_d.deltaDist    = ( ( scaledAdd + 3 * m_DistStepAdd ) * ( qIdx + 3 ) + m_DistAdd ) >> m_DistShift;
-    pq_d.absLevel     = ( qIdx + 4 ) >> 1;
-
-    return false;
   }
 
   const int32_t g_goRiceBits[4][RICEMAX] =
@@ -1291,12 +1220,17 @@ void DepQuant::xQuantDQ( TransformUnit& tu, const CCoeffBuf& srcCoeff, const Com
 
   // Chroma in P and B slices: when no path can beat the all-zero TU, skip the trellis (qCoeff and absSum are already 0).
   // Not in I slices, where the proof rarely succeeds and costs more than it saves.
-  if( isChroma( compID ) && !enableScalingLists && !tu.cs->slice->isIntra()
-      && xProvesAllZero( tuPars, tCoeff, firstTestPos, defaultQuantisationCoefficient ) )
+  // The proof is a lower bound of the trellis's costs kept in sync by hand: the extra checks (DEBUG_EXTRA_CHECKS) run the
+  // trellis anyway and check that it agrees.
+  const bool provenAllZero = isChroma( compID ) && !enableScalingLists && !tu.cs->slice->isIntra()
+                             && xProvesAllZero( tuPars, tCoeff, firstTestPos, defaultQuantisationCoefficient );
+#if !DEBUG_EXTRA_CHECKS
+  if( provenAllZero )
   {
     tu.lastPos[compID] = -1;
     return;
   }
+#endif
 
   m_commonCtx.reset( tuPars, *this );
   for( int k = 0; k < 4; k++ )
@@ -1383,6 +1317,9 @@ void DepQuant::xQuantDQ( TransformUnit& tu, const CCoeffBuf& srcCoeff, const Com
   absSum = sum;
 
   tu.lastPos[compID] = scanIdx - 1;
+#if DEBUG_EXTRA_CHECKS
+  CHECK( provenAllZero && scanIdx > 0, "xProvesAllZero proved a TU all zero that the trellis codes with levels" );
+#endif
 }
 
 void DepQuant::xDequantDQ( const TransformUnit& tu,  CoeffBuf& recCoeff, const ComponentID compID, const QpParam& cQP, bool enableScalingLists, int* piDequantCoef )
@@ -1551,9 +1488,7 @@ DepQuant::~DepQuant()
 
 void DepQuant::quant( TransformUnit& tu, const ComponentID compID, const CCoeffBuf& pSrc, TCoeff& uiAbsSum, const QpParam& cQP, const Ctx& ctx )
 {
-  // selective RDOQ zeroes a block whose coefficients all lie below the plain dead zone; psy-rdoq's credit can keep such
-  // coefficients, so its blocks always go through the quantizer
-  if( tu.cs->picture->useSelectiveRdoq && !m_quant.usesPsyRdoq( tu, compID ) && !xNeedRDOQ( tu, compID, pSrc, cQP ) )
+  if( tu.cs->picture->useSelectiveRdoq && !xNeedRDOQ( tu, compID, pSrc, cQP ) )
   {
     tu.lastPos[compID] = -1;
     uiAbsSum           =  0;
@@ -1580,11 +1515,7 @@ void DepQuant::quant( TransformUnit& tu, const ComponentID compID, const CCoeffB
       enableScalingLists                = getUseScalingList(width, height, (tu.mtsIdx[compID] == MTS_SKIP), isLfnstApplied);
       quantCoeff                        = Quant::getQuantCoeff(scalingListType, qpRem, log2TrWidth, log2TrHeight);
     }
-    // LevelLambda scales the lambda of the luma level decisions only: below 1.0 a small coefficient survives more often
-    // (a smaller deadzone, as x264's --tune grain lowers its trellis deadzones); mode decisions, chroma and transform
-    // skip (RDOQ) keep theirs
-    const double dqLambda = isLuma( compID ) ? Quant::m_dLambda * m_levelLambdaScale : Quant::m_dLambda;
-    xQuantDQ( tu, pSrc, compID, cQP, dqLambda, ctx, uiAbsSum, enableScalingLists, quantCoeff );
+    xQuantDQ( tu, pSrc, compID, cQP, Quant::m_dLambda, ctx, uiAbsSum, enableScalingLists, quantCoeff );
   }
   else
   {

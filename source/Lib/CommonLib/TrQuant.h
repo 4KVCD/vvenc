@@ -98,8 +98,7 @@ public:
              const bool bEnc,
              const int  thrValue,
              const int  sbbSkipThrVal,      // the all-zero sub-block limit of RDOQ2 and DQ, in half quantization steps with 6 fractional bits
-             const bool keepHighBand,
-             const double levelLambdaScale
+             const bool keepHighBand
            );
 
 public:
@@ -120,8 +119,6 @@ public:
   void   scaleLambda ( const double scale)                    { m_quant->scaleLambda(scale);}
 
   DepQuant* getQuant ()                                       { return m_quant; }
-  // quantises once more, without psy-rdoq, the luma coefficients the last transformNxN call (same loadTr) transformed
-  void requantLumaWithoutPsyRdoq( TransformUnit& tu, const QpParam& cQP, TCoeff& uiAbsSum, const Ctx& ctx, const bool loadTr );
 
   // joint Cb-Cr residual transforms, indexed by the ICT mode -3..3 (public for the unit test)
   static const int maxAbsIctMode = 3;
@@ -143,6 +140,17 @@ private:
   DepQuant* m_quant;          //!< Quantizer
   TCoeff    m_tempInMatrix[48];
   TCoeff    m_lfnstFwdIn[48];     // what the forward LFNST takes from the primary transform; only xFwdLfnst writes it
+#if DEBUG_EXTRA_CHECKS
+  // the block, component and intra prediction m_lfnstFwdIn was kept for (LFNST_PRIMARY_KEEP)
+  struct LfnstFwdInKey
+  {
+    CompArea area;
+    int      intraDir;
+    bool     mip;
+    bool operator==( const LfnstFwdInKey& o ) const { return area == o.area && area.compID == o.area.compID && intraDir == o.intraDir && mip == o.mip; }
+  };
+  LfnstFwdInKey m_lfnstFwdInKey{};   // a KNOWN before any KEEP fails the check deterministically
+#endif
   TCoeff    m_tempOutMatrix[48];
   TCoeff   *m_mtsCoeffs[NUM_TRAFO_MODES_MTS];
 

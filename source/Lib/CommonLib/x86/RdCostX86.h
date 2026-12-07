@@ -2485,99 +2485,6 @@ Distortion RdCost::xGetHAD2SADs_SIMD( const DistParam &rcDtParam )
   return std::min( distHad, 2*distSad);
 }
 
-template<X86_VEXT vext> 
-Distortion RdCost::xGetSADwMask_SIMD(const DistParam &rcDtParam)
-{
-  if (rcDtParam.org.width < 4 || rcDtParam.bitDepth > 10 || rcDtParam.applyWeight)
-    return RdCost::xGetSADwMask(rcDtParam);
-
-  const short *src1       = (const short *) rcDtParam.org.buf;
-  const short *src2       = (const short *) rcDtParam.cur.buf;
-  const short *weightMask = (const short *) rcDtParam.mask;
-  int          rows       = rcDtParam.org.height;
-  int          cols       = rcDtParam.org.width;
-  int          subShift   = rcDtParam.subShift;
-  int          subStep    = (1 << subShift);
-  const int    strideSrc1 = rcDtParam.org.stride * subStep;
-  const int    strideSrc2 = rcDtParam.cur.stride * subStep;
-  const int    strideMask = rcDtParam.maskStride * subStep;
-
-  Distortion sum = 0;
-  if (vext >= AVX2 && (cols & 15) == 0)
-  {
-#if defined( USE_AVX2 )
-    // Do for width that multiple of 16
-    __m256i vzero  = _mm256_setzero_si256();
-    __m256i vsum32 = vzero;
-    for (int y = 0; y < rows; y += subStep)
-    {
-      for (int x = 0; x < cols; x += 16)
-      {
-        __m256i vsrc1 = _mm256_loadu_si256((__m256i *) (&src1[x]));
-        __m256i vsrc2 = _mm256_loadu_si256((__m256i *) (&src2[x]));
-        __m256i vmask;
-
-        if (rcDtParam.stepX == -1)
-        {
-          vmask                      = _mm256_loadu_si256((__m256i *) ((&weightMask[x]) - (x << 1) - (16 - 1)));
-          const __m256i shuffle_mask = _mm256_set_epi8(1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14, 1, 0, 3, 2,
-                                                       5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14);
-          vmask                      = _mm256_shuffle_epi8(vmask, shuffle_mask);
-          vmask                      = _mm256_permute4x64_epi64(vmask, _MM_SHUFFLE(1, 0, 3, 2));
-        }
-        else
-        {
-          vmask                      = _mm256_loadu_si256( ( __m256i * ) ( &weightMask[x] ) );
-        }
-
-        vsum32 = _mm256_add_epi32(vsum32, _mm256_madd_epi16(vmask, _mm256_abs_epi16(_mm256_sub_epi16(vsrc1, vsrc2))));
-      }
-      src1       += strideSrc1;
-      src2       += strideSrc2;
-      weightMask += strideMask;
-    }
-    vsum32 = _mm256_hadd_epi32(vsum32, vzero);
-    vsum32 = _mm256_hadd_epi32(vsum32, vzero);
-    sum    = _mm_cvtsi128_si32(_mm256_castsi256_si128(vsum32))
-           + _mm_cvtsi128_si32(_mm256_castsi256_si128(_mm256_permute2x128_si256(vsum32, vsum32, 0x11)));
-#endif
-  }
-  else
-  {
-    // Do with step of 8
-    __m128i vzero  = _mm_setzero_si128();
-    __m128i vsum32 = vzero;
-    for (int y = 0; y < rows; y += subStep)
-    {
-      for (int x = 0; x < cols; x += 8)
-      {
-        __m128i vsrc1 = _mm_loadu_si128((const __m128i *) (&src1[x]));
-        __m128i vsrc2 = _mm_loadu_si128((const __m128i *) (&src2[x]));
-        __m128i vmask;
-        if (rcDtParam.stepX == -1)
-        {
-          vmask                      = _mm_loadu_si128((__m128i *) ((&weightMask[x]) - (x << 1) - (8 - 1)));
-          const __m128i shuffle_mask = _mm_set_epi8(1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14);
-          vmask                      = _mm_shuffle_epi8(vmask, shuffle_mask);
-        }
-        else
-        {
-          vmask = _mm_loadu_si128((const __m128i *) (&weightMask[x]));
-        }
-        vsum32 = _mm_add_epi32(vsum32, _mm_madd_epi16(vmask, _mm_abs_epi16(_mm_sub_epi16(vsrc1, vsrc2))));
-      }
-      src1 += strideSrc1;
-      src2 += strideSrc2;
-      weightMask += strideMask;
-    }
-    vsum32 = _mm_hadd_epi32(vsum32, vzero);
-    vsum32 = _mm_hadd_epi32(vsum32, vzero);
-    sum    = _mm_cvtsi128_si32(vsum32);
-  }
-  sum <<= subShift;
-  return sum >> DISTORTION_PRECISION_ADJUSTMENT(rcDtParam.bitDepth);
-}
-
 template<X86_VEXT vext, bool fastHad, bool stop>
 Distortion RdCost::xGetHADs_SIMD( const DistParam &rcDtParam )
 {
@@ -3410,472 +3317,347 @@ static void bvBitsLine_SIMD( const Mv* predictors, const int x0, const int xStep
   bvBitsLine<BvOps128>( predictors, x0, xStep, count, y, useIMV, bits );
 }
 
+// Tune grain AC bias (RdCost::xAcEnergyGap, xAcTileEnergies): the AC energies of the reconstruction's tiles and, for
+// the picture's tables, of the source's, as acEnergy8x8 and acEnergy4x4 in RdCost.cpp.
+// Ranges: the source, and a reconstruction given without a residual (a prediction or a clipped reconstruction), are
+// 10-bit samples in [0, 1023] (the tunes code at an internal bit depth of 10 only). An 8x8 tile of them keeps 16-bit
+// values through four butterfly stages (at most 16 x 1023) and takes the fifth to 32 bits with madd, as
+// xCalcHAD8x8_AVX2 does with residuals of the same bound; a 4x4 tile stays within 4 x 1023. A reconstruction given as
+// prediction + residual is not clipped, and the residual may use the whole 16-bit range, so it runs on 32-bit values
+// (at most 64 x 65535 after the last stage).
+// The last butterfly stage is never computed: |a + b| + |a - b| = 2 * max( |a|, |b| ), and the sum of the absolute
+// values adds each pair's max once for each of its two values.
+
+// the three butterfly stages between eight rows (rows k and k + 4, k and k + 2, k and k + 1), in place
+template<typename T, typename Add, typename Sub>
+static inline void hadamardRowStages8( T r[8], const Add add, const Sub sub )
+{
+  for( int len = 4; len > 0; len >>= 1 )
+  {
+    for( int k = 0; k < 8; k++ )
+    {
+      if( ( k & len ) == 0 )
+      {
+        const T a  = r[k];
+        const T b  = r[k + len];
+        r[k]       = add( a, b );
+        r[k + len] = sub( a, b );
+      }
+    }
+  }
+}
+
+// each pair of 32-bit neighbours' max( |a|, |b| ), in both of its values
+static inline __m128i maxAbsOfNeighbours32_SSE( const __m128i x )
+{
+  const __m128i absX = _mm_abs_epi32( x );
+  return _mm_max_epi32( absX, _mm_shuffle_epi32( absX, 0xB1 ) );
+}
+
+static inline int sumOfValues32_SSE( __m128i x )
+{
+  x = _mm_add_epi32( x, _mm_shuffle_epi32( x, 0x4E ) );
+  x = _mm_add_epi32( x, _mm_shuffle_epi32( x, 0xB1 ) );
+  return _mm_cvtsi128_si32( x );
+}
+
+// the AC energy (acEnergy8x8) of an 8x8 tile of 10-bit samples: 16-bit values, one row per register
+static inline int acEnergy8x8Samples_SSE( const Pel* src, const ptrdiff_t stride )
+{
+  __m128i r[8];
+  for( int y = 0; y < 8; y++ )
+  {
+    r[y] = _mm_loadu_si128( ( const __m128i* ) ( src + y * stride ) );
+  }
+  hadamardRowStages8( r, []( const __m128i a, const __m128i b ) { return _mm_add_epi16( a, b ); },
+                    []( const __m128i a, const __m128i b ) { return _mm_sub_epi16( a, b ); } );
+
+  const __m128i negateHighHalf = _mm_setr_epi16( 1, 1, 1, 1, -1, -1, -1, -1 );
+  const __m128i plus           = _mm_set1_epi16( 1 );
+  const __m128i plusMinus      = _mm_setr_epi16( 1, -1, 1, -1, 1, -1, 1, -1 );
+  __m128i       absSum         = _mm_setzero_si128();
+  int           dc             = 0;
+  for( int y = 0; y < 8; y++ )
+  {
+    // columns c and c + 4: the halves of the row (sums in the low half, differences in the high half)
+    const __m128i x    = _mm_add_epi16( _mm_shuffle_epi32( r[y], 0x4E ), _mm_sign_epi16( r[y], negateHighHalf ) );
+    // columns c and c + 1: 16-bit neighbours, as madd's 32-bit sums and differences; columns c and c + 2, their 32-bit
+    // neighbours, are the last stage
+    const __m128i sums = _mm_madd_epi16( x, plus );
+    const __m128i difs = _mm_madd_epi16( x, plusMinus );
+    absSum = _mm_add_epi32( absSum, maxAbsOfNeighbours32_SSE( sums ) );
+    absSum = _mm_add_epi32( absSum, maxAbsOfNeighbours32_SSE( difs ) );
+    if( y == 0 )
+    {
+      dc = _mm_cvtsi128_si32( sums ) + _mm_extract_epi32( sums, 1 );   // row 0 holds the column sums
+    }
+  }
+  return ( ( sumOfValues32_SSE( absSum ) + 2 ) >> 2 ) - ( ( dc + 2 ) >> 2 );
+}
+
+// the AC energy (acEnergy8x8) of the 8x8 tile a + b, b an unclipped residual: 32-bit values, columns 0-3 of each row in
+// one register and 4-7 in another
+static inline int acEnergy8x8WithResi_SSE( const Pel* a, const ptrdiff_t aStride, const Pel* b, const ptrdiff_t bStride )
+{
+  __m128i lo[8], hi[8];
+  for( int y = 0; y < 8; y++ )
+  {
+    const __m128i rowA = _mm_loadu_si128( ( const __m128i* ) ( a + y * aStride ) );
+    const __m128i rowB = _mm_loadu_si128( ( const __m128i* ) ( b + y * bStride ) );
+    lo[y] = _mm_add_epi32( _mm_cvtepi16_epi32( rowA ), _mm_cvtepi16_epi32( rowB ) );
+    hi[y] = _mm_add_epi32( _mm_cvtepi16_epi32( _mm_unpackhi_epi64( rowA, rowA ) ), _mm_cvtepi16_epi32( _mm_unpackhi_epi64( rowB, rowB ) ) );
+  }
+  const auto add = []( const __m128i x, const __m128i y ) { return _mm_add_epi32( x, y ); };
+  const auto sub = []( const __m128i x, const __m128i y ) { return _mm_sub_epi32( x, y ); };
+  hadamardRowStages8( lo, add, sub );
+  hadamardRowStages8( hi, add, sub );
+
+  __m128i absSum = _mm_setzero_si128();
+  int     dc     = 0;
+  for( int y = 0; y < 8; y++ )
+  {
+    // columns c and c + 4: the two registers of the row
+    const __m128i sums  = add( lo[y], hi[y] );
+    const __m128i difs  = sub( lo[y], hi[y] );
+    // columns c and c + 2: the 64-bit halves, sums' and difs' low halves against their high halves
+    const __m128i evens = _mm_unpacklo_epi64( sums, difs );
+    const __m128i odds  = _mm_unpackhi_epi64( sums, difs );
+    const __m128i x     = add( evens, odds );
+    const __m128i z     = sub( evens, odds );
+    // columns c and c + 1, 32-bit neighbours, are the last stage
+    absSum = _mm_add_epi32( absSum, maxAbsOfNeighbours32_SSE( x ) );
+    absSum = _mm_add_epi32( absSum, maxAbsOfNeighbours32_SSE( z ) );
+    if( y == 0 )
+    {
+      dc = _mm_cvtsi128_si32( x ) + _mm_extract_epi32( x, 1 );   // row 0 holds the column sums
+    }
+  }
+  return ( ( sumOfValues32_SSE( absSum ) + 2 ) >> 2 ) - ( ( dc + 2 ) >> 2 );
+}
+
+// the AC energy (acEnergy4x4) of a 4x4 tile of 10-bit samples: 16-bit values, rows 0 and 1 in one register, 2 and 3
+// in the other. The first stage of each pass halves its sums and differences with an arithmetic shift, rounding down
+// as the C version's >> 1.
+static inline int acEnergy4x4Samples_SSE( const Pel* src, const ptrdiff_t stride )
+{
+  const __m128i rows01 = _mm_unpacklo_epi64( _vv_loadl_epi64( ( const __m128i* ) src ), _vv_loadl_epi64( ( const __m128i* ) ( src + stride ) ) );
+  const __m128i rows23 = _mm_unpacklo_epi64( _vv_loadl_epi64( ( const __m128i* ) ( src + 2 * stride ) ), _vv_loadl_epi64( ( const __m128i* ) ( src + 3 * stride ) ) );
+
+  // the vertical pass: rows 0 and 1, 2 and 3 (the halves of each register), halved; then rows 0 and 2, 1 and 3 (the
+  // registers)
+  const __m128i negateHighHalf = _mm_setr_epi16( 1, 1, 1, 1, -1, -1, -1, -1 );
+  const auto    halvesHalved   = [&]( const __m128i x ) { return _mm_srai_epi16( _mm_add_epi16( _mm_shuffle_epi32( x, 0x4E ), _mm_sign_epi16( x, negateHighHalf ) ), 1 ); };
+  const __m128i h01 = halvesHalved( rows01 );
+  const __m128i h23 = halvesHalved( rows23 );
+  const __m128i top    = _mm_add_epi16( h01, h23 );   // vertical coefficients 0 and 1
+  const __m128i bottom = _mm_sub_epi16( h01, h23 );   // vertical coefficients 2 and 3
+
+  // the horizontal pass: columns c and c + 1 (16-bit neighbours), halved; then columns c and c + 2 (the neighbouring
+  // 32-bit pairs), the last stage
+  const __m128i swapNeighbours = _mm_setr_epi8( 2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13 );
+  const __m128i negateOdd      = _mm_setr_epi16( 1, -1, 1, -1, 1, -1, 1, -1 );
+  const auto    neighboursHalved = [&]( const __m128i x ) { return _mm_srai_epi16( _mm_add_epi16( _mm_shuffle_epi8( x, swapNeighbours ), _mm_sign_epi16( x, negateOdd ) ), 1 ); };
+  const auto    maxAbsOfPairs    = []( const __m128i x ) { const __m128i absX = _mm_abs_epi16( x ); return _mm_max_epi16( absX, _mm_shuffle_epi32( absX, 0xB1 ) ); };
+  const __m128i t = neighboursHalved( top );
+  const __m128i u = neighboursHalved( bottom );
+  const __m128i absSum = _mm_madd_epi16( _mm_add_epi16( maxAbsOfPairs( t ), maxAbsOfPairs( u ) ), _mm_set1_epi16( 1 ) );
+  const int     dc     = int16_t( _mm_extract_epi16( t, 0 ) ) + int16_t( _mm_extract_epi16( t, 2 ) );
+  return ( sumOfValues32_SSE( absSum ) << 1 ) - dc;
+}
+
+// the AC energy (acEnergy4x4) of the 4x4 tile a + b, b an unclipped residual: 32-bit values, one row per register
+static inline int acEnergy4x4WithResi_SSE( const Pel* a, const ptrdiff_t aStride, const Pel* b, const ptrdiff_t bStride )
+{
+  __m128i r[4];
+  for( int y = 0; y < 4; y++ )
+  {
+    r[y] = _mm_add_epi32( _mm_cvtepi16_epi32( _vv_loadl_epi64( ( const __m128i* ) ( a + y * aStride ) ) ),
+                          _mm_cvtepi16_epi32( _vv_loadl_epi64( ( const __m128i* ) ( b + y * bStride ) ) ) );
+  }
+  // the vertical pass: rows 0 and 1, 2 and 3, halved; then rows 0 and 2, 1 and 3
+  const __m128i h0 = _mm_srai_epi32( _mm_add_epi32( r[0], r[1] ), 1 );
+  const __m128i h1 = _mm_srai_epi32( _mm_sub_epi32( r[0], r[1] ), 1 );
+  const __m128i h2 = _mm_srai_epi32( _mm_add_epi32( r[2], r[3] ), 1 );
+  const __m128i h3 = _mm_srai_epi32( _mm_sub_epi32( r[2], r[3] ), 1 );
+  const __m128i v[4] = { _mm_add_epi32( h0, h2 ), _mm_add_epi32( h1, h3 ), _mm_sub_epi32( h0, h2 ), _mm_sub_epi32( h1, h3 ) };
+
+  // the horizontal pass: columns c and c + 1 (32-bit neighbours), halved; then columns c and c + 2 (the 64-bit
+  // halves), the last stage
+  const __m128i negateOdd = _mm_setr_epi32( 1, -1, 1, -1 );
+  __m128i       absSum    = _mm_setzero_si128();
+  int           dc        = 0;
+  for( int k = 0; k < 4; k++ )
+  {
+    const __m128i x    = _mm_srai_epi32( _mm_add_epi32( _mm_shuffle_epi32( v[k], 0xB1 ), _mm_sign_epi32( v[k], negateOdd ) ), 1 );
+    const __m128i absX = _mm_abs_epi32( x );
+    absSum = _mm_add_epi32( absSum, _mm_max_epi32( absX, _mm_shuffle_epi32( absX, 0x4E ) ) );
+    if( k == 0 )
+    {
+      dc = _mm_cvtsi128_si32( x ) + _mm_extract_epi32( x, 2 );
+    }
+  }
+  return ( sumOfValues32_SSE( absSum ) << 1 ) - dc;
+}
+
 #ifdef USE_AVX2
-// psy-rd: the L1 norm of an 8x8 block's unnormalized Walsh-Hadamard transform over the fine band PSY_BAND_8x8 (RdCost.h).
-// One register per row of 8 int32 (10-bit samples give coefficients up to 64 * 1023, too large for int16). Butterflies
-// between the 8 registers transform along the columns (register = vertical frequency v, lane = column); after a
-// transpose the same butterflies transform along the rows, so register u, lane v holds coefficient (u, v) in the
-// natural order of the C version. The band is symmetric in u and v, so its mask row u is register u's lane mask.
-static inline void hadamardButterflies8x8_AVX2( __m256i r[8] )
+// the AC energy (acEnergy8x8) of an 8x8 tile of 10-bit samples: 16-bit values, two rows per register, one per lane,
+// as xCalcHAD8x8_AVX2
+static inline int acEnergy8x8Samples_AVX2( const Pel* src, const ptrdiff_t stride )
 {
-  for( int len = 1; len < 8; len <<= 1 )
-    for( int y = 0; y < 8; y += 2 * len )
-      for( int k = y; k < y + len; k++ )
-      {
-        const __m256i a = r[k], b = r[k + len];
-        r[k]       = _mm256_add_epi32( a, b );
-        r[k + len] = _mm256_sub_epi32( a, b );
-      }
-}
-
-static inline void transpose8x8Epi32_AVX2( __m256i r[8] )
-{
-  __m256i t[8], u[8];
-  for( int i = 0; i < 8; i += 2 )   // 2x2 blocks of 32-bit elements
+  // r[k] holds the rows 2k and 2k + 1
+  __m256i r[4];
+  for( int k = 0; k < 4; k++ )
   {
-    t[i]     = _mm256_unpacklo_epi32( r[i], r[i + 1] );
-    t[i + 1] = _mm256_unpackhi_epi32( r[i], r[i + 1] );
+    const Pel* row = src + 2 * k * stride;
+    r[k] = _mm256_inserti128_si256( _mm256_castsi128_si256( _mm_loadu_si128( ( const __m128i* ) row ) ),
+                                    _mm_loadu_si128( ( const __m128i* ) ( row + stride ) ), 1 );
   }
-  for( int i = 0; i < 8; i += 4 )   // 4x4 blocks within each 128-bit lane
+
+  // the vertical transform: the stages between the registers (rows k and k + 4, then k and k + 2), then the one
+  // between the lanes (k and k + 1); then the first horizontal stage, between the halves (columns c and c + 4)
+  const __m256i sum02 = _mm256_add_epi16( r[0], r[2] );
+  const __m256i sum13 = _mm256_add_epi16( r[1], r[3] );
+  const __m256i dif02 = _mm256_sub_epi16( r[0], r[2] );
+  const __m256i dif13 = _mm256_sub_epi16( r[1], r[3] );
+  r[0] = _mm256_add_epi16( sum02, sum13 );
+  r[1] = _mm256_sub_epi16( sum02, sum13 );
+  r[2] = _mm256_add_epi16( dif02, dif13 );
+  r[3] = _mm256_sub_epi16( dif02, dif13 );
+
+  // columns c and c + 1 as madd's 32-bit sums and differences of 16-bit neighbours; columns c and c + 2, their 32-bit
+  // neighbours, are the last stage
+  const __m256i plus      = _mm256_set1_epi16( 1 );
+  const __m256i plusMinus = _mm256_setr_epi16( 1, -1, 1, -1, 1, -1, 1, -1, 1, -1, 1, -1, 1, -1, 1, -1 );
+  __m256i       absSum    = _mm256_setzero_si256();
+  int           dc        = 0;
+  for( int k = 0; k < 4; k++ )
   {
-    u[i]     = _mm256_unpacklo_epi64( t[i],     t[i + 2] );
-    u[i + 1] = _mm256_unpackhi_epi64( t[i],     t[i + 2] );
-    u[i + 2] = _mm256_unpacklo_epi64( t[i + 1], t[i + 3] );
-    u[i + 3] = _mm256_unpackhi_epi64( t[i + 1], t[i + 3] );
-  }
-  for( int i = 0; i < 4; i++ )      // 8x8: the 128-bit lanes of rows i and i + 4
-  {
-    r[i]     = _mm256_permute2x128_si256( u[i], u[i + 4], 0x20 );
-    r[i + 4] = _mm256_permute2x128_si256( u[i], u[i + 4], 0x31 );
-  }
-}
-
-// the fine-band sum of the 8x8 block whose rows (8 int32 each) are r
-static inline int64_t psyBandRows8x8_AVX2( __m256i r[8] )
-{
-  hadamardButterflies8x8_AVX2( r );
-  transpose8x8Epi32_AVX2( r );
-  hadamardButterflies8x8_AVX2( r );
-  // 64 coefficients of at most 64 x 2^15 = 2^21 each (int16 inputs): the int32 sums cannot overflow
-  __m256i acc = _mm256_setzero_si256();
-  for( int u = 0; u < 8; u++ )
-  {
-    const __m256i keep = _mm256_load_si256( ( const __m256i* ) ( PSY_BAND_8x8.keep + 8 * u ) );
-    acc = _mm256_add_epi32( acc, _mm256_and_si256( _mm256_abs_epi32( r[u] ), keep ) );
-  }
-  __m128i sum = _mm_add_epi32( _mm256_castsi256_si128( acc ), _mm256_extracti128_si256( acc, 1 ) );
-  sum = _mm_add_epi32( sum, _mm_shuffle_epi32( sum, 0x4e ) );
-  sum = _mm_add_epi32( sum, _mm_shuffle_epi32( sum, 0xb1 ) );
-  return _mm_cvtsi128_si32( sum );
-}
-
-// the sum of the 8 int32 lanes
-static inline int64_t sumLanesEpi32_AVX2( const __m256i v )
-{
-  __m128i sum = _mm_add_epi32( _mm256_castsi256_si128( v ), _mm256_extracti128_si256( v, 1 ) );
-  sum = _mm_add_epi32( sum, _mm_shuffle_epi32( sum, 0x4e ) );
-  sum = _mm_add_epi32( sum, _mm_shuffle_epi32( sum, 0xb1 ) );
-  return _mm_cvtsi128_si32( sum );
-}
-
-// The group sums of an 8x8 transform held in 8 registers are masked sums over the registers. Two layouts:
-// - the transform of psyGroupSumsRows8x8_AVX2 holds the coefficients transposed against the C version (register u,
-//   lane v: see psyBandRows8x8_AVX2), which exchanges the two single-axis orientations of the groups: the C version's
-//   group g is the masked sum with the mask of group psyTransposedGroup( g ) (orientations 0 and 1 exchanged, the
-//   ring, + 3, kept), register u's lanes masked by row u of the mask;
-// - the transform built from four 4x4 quarters (psyTileGroupSums8x8_AVX2) holds per quarter two registers of its rows
-//   in the C version's orientation (PSY_QUARTER_MASKS_8x8).
-static constexpr int psyTransposedGroup( int g )
-{
-  return g % 3 == 2 ? g : g - g % 3 + 1 - g % 3;
-}
-
-struct PsyRowMasks8x8
-{
-  static constexpr const int32_t* lanes( int g, int reg ) { return PSY_GROUPS_8x8.keep[g] + 8 * reg; }
-};
-
-// register 2 q + k of quarter q = 2 vHigh + uHigh holds rows vLow = 2 k and 2 k + 1 of the quarter: lane l is the 8x8
-// coefficient ( 4 vHigh + 2 k + l / 4, 4 uHigh + l % 4 ) (see RdCost::xPsyTileGroupSums8x8)
-struct PsyQuarterMaskTable
-{
-  alignas( 32 ) int32_t keep[PSY_NUM_GROUPS][8][8];
-};
-
-static constexpr PsyQuarterMaskTable psyQuarterMaskTable()
-{
-  PsyQuarterMaskTable table{};
-  for( int g = 0; g < PSY_NUM_GROUPS; g++ )
-    for( int reg = 0; reg < 8; reg++ )
-      for( int lane = 0; lane < 8; lane++ )
-      {
-        const int quarter = reg >> 1, k = reg & 1;
-        const int v = 4 * ( quarter >> 1 ) + 2 * k + ( lane >> 2 ), u = 4 * ( quarter & 1 ) + ( lane & 3 );
-        table.keep[g][reg][lane] = PSY_GROUPS_8x8.keep[g][v * 8 + u];
-      }
-  return table;
-}
-
-static constexpr PsyQuarterMaskTable PSY_QUARTER_MASKS_8x8 = psyQuarterMaskTable();
-
-struct PsyQuarterMasks8x8
-{
-  static constexpr const int32_t* lanes( int g, int reg ) { return PSY_QUARTER_MASKS_8x8.keep[g][reg]; }
-};
-
-// true when the mask of group g keeps a lane of register reg. A group holds 9 coefficients on average, which fill 3 or
-// 4 of the 8 registers: the masked sums skip the others at compile time (21 or 22 of the 48).
-template<class Masks>
-static constexpr bool psyMaskUsed( int g, int reg )
-{
-  for( int lane = 0; lane < 8; lane++ )
-  {
-    if( Masks::lanes( g, reg )[lane] )
+    const __m256i x    = xHadamardHalfStage16_AVX2( xHadamardLaneStage16_AVX2( r[k] ) );
+    const __m256i sums = _mm256_madd_epi16( x, plus );
+    const __m256i difs = _mm256_madd_epi16( x, plusMinus );
+    absSum = _mm256_add_epi32( absSum, xMaxAbsOfNeighbours32_AVX2( sums ) );
+    absSum = _mm256_add_epi32( absSum, xMaxAbsOfNeighbours32_AVX2( difs ) );
+    if( k == 0 )
     {
-      return true;
+      dc = _mm_cvtsi128_si32( _mm256_castsi256_si128( sums ) ) + _mm256_extract_epi32( sums, 1 );   // the column sums
     }
   }
-  return false;
+  return ( ( int( xSumOfValues32_AVX2( absSum ) ) + 2 ) >> 2 ) - ( ( dc + 2 ) >> 2 );
 }
 
-// acc += the magnitudes in registers reg ... 7 of absRegs that the mask of group g keeps (unrolled at compile time)
-template<class Masks, int g, int reg>
-struct PsyMaskedSum_AVX2
-{
-  static constexpr bool used = psyMaskUsed<Masks>( g, reg );
-  static inline void add( const __m256i* absRegs, __m256i& acc )
-  {
-    if( used )
-    {
-      const __m256i keep = _mm256_load_si256( ( const __m256i* ) Masks::lanes( g, reg ) );
-      acc = _mm256_add_epi32( acc, _mm256_and_si256( absRegs[reg], keep ) );
-    }
-    PsyMaskedSum_AVX2<Masks, g, reg + 1>::add( absRegs, acc );
-  }
-};
-
-template<class Masks, int g>
-struct PsyMaskedSum_AVX2<Masks, g, 8>
-{
-  static inline void add( const __m256i*, __m256i& ) {}
-};
-
-// the lanes whose sum is group g (of the masks' table) of the magnitudes absRegs
-template<class Masks, int g>
-static inline __m256i psyGroupLanes8x8_AVX2( const __m256i* absRegs )
-{
-  __m256i acc = _mm256_setzero_si256();
-  PsyMaskedSum_AVX2<Masks, g, 0>::add( absRegs, acc );
-  return acc;
-}
-
-// The six lane sums of acc together, groups 0 ... 3 into the lanes of sums0123 and groups 4 and 5 into lanes 0 and 1
-// of sums45 (lanes 2 and 3 repeat them): a horizontal add of two registers leaves each one's pair sums side by side in
-// every 128-bit half, so two rounds give, per half, the half-sums of four groups; the halves are then added.
-static inline void psySumLanes6_AVX2( const __m256i acc[PSY_NUM_GROUPS], __m128i& sums0123, __m128i& sums45 )
-{
-  const __m256i pairs01  = _mm256_hadd_epi32( acc[0], acc[1] );
-  const __m256i pairs23  = _mm256_hadd_epi32( acc[2], acc[3] );
-  const __m256i pairs45  = _mm256_hadd_epi32( acc[4], acc[5] );
-  const __m256i half0123 = _mm256_hadd_epi32( pairs01, pairs23 );
-  const __m256i half45   = _mm256_hadd_epi32( pairs45, pairs45 );
-  sums0123 = _mm_add_epi32( _mm256_castsi256_si128( half0123 ), _mm256_extracti128_si256( half0123, 1 ) );
-  sums45   = _mm_add_epi32( _mm256_castsi256_si128( half45 ), _mm256_extracti128_si256( half45, 1 ) );
-}
-
-// the rows of the 8x8 block a as int32, or of a + b when b is given: the rows added in int16 before widening (a sum
-// outside int16 wraps as the C version's Pel sum)
-static inline void psyLoadRows8x8_AVX2( const Pel* a, ptrdiff_t aStride, const Pel* b, ptrdiff_t bStride, __m256i r[8] )
-{
-  for( int y = 0; y < 8; y++ )
-  {
-    __m128i row = _mm_loadu_si128( ( const __m128i* ) ( a + y * aStride ) );
-    if( b )
-    {
-      row = _mm_add_epi16( row, _mm_loadu_si128( ( const __m128i* ) ( b + y * bStride ) ) );
-    }
-    r[y] = _mm256_cvtepi16_epi32( row );
-  }
-}
-
-// The group sums (PSY_GROUPS_8x8) of the 8x8 block whose rows are r, in the C version's order (psySumLanes6_AVX2). One
-// transform; a group's sum of at most 18 coefficients of 2^21 stays inside int32.
-static inline void psyGroupSumsRows8x8_AVX2( __m256i r[8], __m128i& sums0123, __m128i& sums45 )
-{
-  hadamardButterflies8x8_AVX2( r );
-  transpose8x8Epi32_AVX2( r );
-  hadamardButterflies8x8_AVX2( r );
-  for( int u = 0; u < 8; u++ )
-  {
-    r[u] = _mm256_abs_epi32( r[u] );
-  }
-  const __m256i acc[PSY_NUM_GROUPS] = { psyGroupLanes8x8_AVX2<PsyRowMasks8x8, psyTransposedGroup( 0 )>( r ), psyGroupLanes8x8_AVX2<PsyRowMasks8x8, psyTransposedGroup( 1 )>( r ),
-                                        psyGroupLanes8x8_AVX2<PsyRowMasks8x8, psyTransposedGroup( 2 )>( r ), psyGroupLanes8x8_AVX2<PsyRowMasks8x8, psyTransposedGroup( 3 )>( r ),
-                                        psyGroupLanes8x8_AVX2<PsyRowMasks8x8, psyTransposedGroup( 4 )>( r ), psyGroupLanes8x8_AVX2<PsyRowMasks8x8, psyTransposedGroup( 5 )>( r ) };
-  psySumLanes6_AVX2( acc, sums0123, sums45 );
-}
-
-// the lane sums of recSums (into *recL1) and of diffs (returned), both in int32
-static inline int64_t psySumRecAndDiff_SSE( const __m128i recSums, const __m128i diffs, int64_t* recL1 )
-{
-  const __m128i pairs = _mm_hadd_epi32( recSums, diffs );   // rec 0 + 1, rec 2 + 3, diff 0 + 1, diff 2 + 3
-  const __m128i sums  = _mm_hadd_epi32( pairs, pairs );     // rec, diff, rec, diff
-  *recL1 = _mm_cvtsi128_si32( sums );
-  return _mm_extract_epi32( sums, 1 );
-}
-
-// psy-rd's group sums of an 8x8 block (RdCost::m_psyGroupSums8x8): per group of PSY_GROUPS_8x8 the L1 of the block's
-// transform coefficients, of a or of a + b
-static void psyGroupSums8x8_AVX2( const Pel* a, ptrdiff_t aStride, const Pel* b, ptrdiff_t bStride, int64_t sums[PSY_NUM_GROUPS] )
-{
-  __m256i r[8];
-  psyLoadRows8x8_AVX2( a, aStride, b, bStride, r );
-  __m128i sums0123, sums45;
-  psyGroupSumsRows8x8_AVX2( r, sums0123, sums45 );
-  alignas( 16 ) int32_t laneSums[8];
-  _mm_store_si128( ( __m128i* ) laneSums,         sums0123 );
-  _mm_store_si128( ( __m128i* ) ( laneSums + 4 ), sums45 );
-  for( int g = 0; g < PSY_NUM_GROUPS; g++ )
-  {
-    sums[g] = laneSums[g];
-  }
-}
-
-// psy-rd's grouped band difference of an 8x8 block (RdCost::m_psyGroupDiff8x8): the group sums of rec (+ resi) as
-// psyGroupSums8x8_AVX2, then their differences to the source's and both totals in int32 (each difference is under
-// 2^27, the total under 2^30)
-static int64_t psyGroupDiff8x8_AVX2( const Pel* rec, ptrdiff_t recStride, const Pel* resi, ptrdiff_t resiStride, const int32_t orgGroups[PSY_NUM_GROUPS], int64_t* recL1 )
-{
-  __m256i r[8];
-  psyLoadRows8x8_AVX2( rec, recStride, resi, resiStride, r );
-  __m128i rec0123, rec45;
-  psyGroupSumsRows8x8_AVX2( r, rec0123, rec45 );
-  rec45 = _mm_move_epi64( rec45 );   // groups 4 and 5 only: the repeats cleared, as the source's lanes 2 and 3 below
-  const __m128i org0123 = _mm_loadu_si128( ( const __m128i* ) orgGroups );
-  const __m128i org45   = _mm_loadl_epi64( ( const __m128i* ) ( orgGroups + 4 ) );
-  const __m128i diffs   = _mm_add_epi32( _mm_abs_epi32( _mm_sub_epi32( org0123, rec0123 ) ), _mm_abs_epi32( _mm_sub_epi32( org45, rec45 ) ) );
-  return psySumRecAndDiff_SSE( _mm_add_epi32( rec0123, rec45 ), diffs, recL1 );
-}
-
-static int64_t psyBand8x8_AVX2( const Pel* src, ptrdiff_t stride )
+// the AC energy (acEnergy8x8) of the 8x8 tile a + b, b an unclipped residual: 32-bit values, one row per register
+static inline int acEnergy8x8WithResi_AVX2( const Pel* a, const ptrdiff_t aStride, const Pel* b, const ptrdiff_t bStride )
 {
   __m256i r[8];
   for( int y = 0; y < 8; y++ )
   {
-    r[y] = _mm256_cvtepi16_epi32( _mm_loadu_si128( ( const __m128i* ) ( src + y * stride ) ) );
+    r[y] = _mm256_add_epi32( _mm256_cvtepi16_epi32( _mm_loadu_si128( ( const __m128i* ) ( a + y * aStride ) ) ),
+                             _mm256_cvtepi16_epi32( _mm_loadu_si128( ( const __m128i* ) ( b + y * bStride ) ) ) );
   }
-  return psyBandRows8x8_AVX2( r );
-}
+  const auto add = []( const __m256i x, const __m256i y ) { return _mm256_add_epi32( x, y ); };
+  const auto sub = []( const __m256i x, const __m256i y ) { return _mm256_sub_epi32( x, y ); };
+  hadamardRowStages8( r, add, sub );
 
-// the two butterfly stages of a 4-point transform in each 4 x int32 group: (x0 + x1, x0 - x1, x2 + x3, x2 - x3), then the
-// same between the pairs: lane u of each group holds coefficient u in the natural order of the C version.
-static inline __m256i hadamardRows4_AVX2( __m256i x )
-{
-  __m256i sw = _mm256_shuffle_epi32( x, 0xb1 );   // x1 x0 x3 x2
-  x  = _mm256_blend_epi32( _mm256_add_epi32( x, sw ), _mm256_sub_epi32( sw, x ), 0xaa );
-  sw = _mm256_shuffle_epi32( x, 0x4e );           // x2 x3 x0 x1
-  return _mm256_blend_epi32( _mm256_add_epi32( x, sw ), _mm256_sub_epi32( sw, x ), 0xcc );
-}
-
-// The transform coefficients' magnitudes of the 4x4 block whose rows 0 / 1 are in the 128-bit lanes of r01 and rows
-// 2 / 3 in those of r23 (int32): abs0 holds the vertical frequencies v = 0 | 2 in its 128-bit halves, abs1 v = 1 | 3,
-// lane u of a half the horizontal frequency u.
-static inline void psyAbsTransform4x4_AVX2( const __m256i r01, const __m256i r23, __m256i& abs0, __m256i& abs1 )
-{
-  // along the columns: rows 0 +- 2 and 1 +- 3, then the lanes regrouped so that ( 0 + 2 ) +- ( 1 + 3 ) and
-  // ( 0 - 2 ) +- ( 1 - 3 ) are one add and one sub
-  const __m256i s  = _mm256_add_epi32( r01, r23 );                // row 0 + 2 | row 1 + 3
-  const __m256i d  = _mm256_sub_epi32( r01, r23 );                // row 0 - 2 | row 1 - 3
-  const __m256i lo = _mm256_permute2x128_si256( s, d, 0x20 );     // row 0 + 2 | row 0 - 2
-  const __m256i hi = _mm256_permute2x128_si256( s, d, 0x31 );     // row 1 + 3 | row 1 - 3
-  abs0 = _mm256_abs_epi32( hadamardRows4_AVX2( _mm256_add_epi32( lo, hi ) ) );   // then along the rows
-  abs1 = _mm256_abs_epi32( hadamardRows4_AVX2( _mm256_sub_epi32( lo, hi ) ) );
-}
-
-// the sum of the magnitudes of psyAbsTransform4x4_AVX2 that a 4x4 mask keeps (row v of the mask at keep + 4 * v);
-// 16 x at most 16 x 2^15: no overflow
-static inline int64_t psyMaskedSum4x4_AVX2( const __m256i abs0, const __m256i abs1, const int32_t* keep )
-{
-  const __m256i keep0 = _mm256_inserti128_si256( _mm256_castsi128_si256( _mm_load_si128( ( const __m128i* ) keep ) ), _mm_load_si128( ( const __m128i* ) ( keep + 8 ) ), 1 );
-  const __m256i keep1 = _mm256_inserti128_si256( _mm256_castsi128_si256( _mm_load_si128( ( const __m128i* ) ( keep + 4 ) ) ), _mm_load_si128( ( const __m128i* ) ( keep + 12 ) ), 1 );
-  return sumLanesEpi32_AVX2( _mm256_add_epi32( _mm256_and_si256( abs0, keep0 ), _mm256_and_si256( abs1, keep1 ) ) );
-}
-
-// the fine-band (PSY_BAND_4x4) sum of the 4x4 block in r01 / r23 (see psyAbsTransform4x4_AVX2)
-static inline int64_t psyBandRows4x4_AVX2( const __m256i r01, const __m256i r23 )
-{
-  __m256i abs0, abs1;
-  psyAbsTransform4x4_AVX2( r01, r23, abs0, abs1 );
-  return psyMaskedSum4x4_AVX2( abs0, abs1, PSY_BAND_4x4.keep );
-}
-
-// two rows of 4 int16 (8 bytes each) as one register of 8 int32, a row per 128-bit lane
-static inline __m256i loadRows4x2_AVX2( const Pel* src, ptrdiff_t stride )
-{
-  const __m128i rows = _mm_unpacklo_epi64( _mm_loadl_epi64( ( const __m128i* ) src ), _mm_loadl_epi64( ( const __m128i* ) ( src + stride ) ) );
-  return _mm256_cvtepi16_epi32( rows );
-}
-
-static int64_t psyBand4x4_AVX2( const Pel* src, ptrdiff_t stride )
-{
-  return psyBandRows4x4_AVX2( loadRows4x2_AVX2( src, stride ), loadRows4x2_AVX2( src + 2 * stride, stride ) );
-}
-
-// the rows of the 4x4 block a (+ b, added in int16 before widening like the 8x8 version) as int32: rows 0 / 1 in the
-// 128-bit lanes of r01, rows 2 / 3 in those of r23 (see psyAbsTransform4x4_AVX2)
-static inline void psyLoadRows4x4_AVX2( const Pel* a, ptrdiff_t aStride, const Pel* b, ptrdiff_t bStride, __m256i& r01, __m256i& r23 )
-{
-  __m256i r[2];
-  for( int i = 0; i < 2; i++ )
+  __m256i absSum = _mm256_setzero_si256();
+  int     dc     = 0;
+  for( int k = 0; k < 8; k += 2 )
   {
-    const Pel* rowA = a + 2 * i * aStride;
-    __m128i    rows = _mm_unpacklo_epi64( _mm_loadl_epi64( ( const __m128i* ) rowA ), _mm_loadl_epi64( ( const __m128i* ) ( rowA + aStride ) ) );
-    if( b )
+    // columns c and c + 4 (the lanes) of rows k and k + 1: their low lanes against their high lanes, row k in the low
+    // lane of the results and row k + 1 in the high lane
+    const __m256i lows  = _mm256_permute2x128_si256( r[k], r[k + 1], 0x20 );
+    const __m256i highs = _mm256_permute2x128_si256( r[k], r[k + 1], 0x31 );
+    const __m256i sums  = add( lows, highs );
+    const __m256i difs  = sub( lows, highs );
+    // columns c and c + 2: the 64-bit halves of each lane, sums' and difs' low halves against their high halves
+    const __m256i evens = _mm256_unpacklo_epi64( sums, difs );
+    const __m256i odds  = _mm256_unpackhi_epi64( sums, difs );
+    const __m256i x     = add( evens, odds );
+    const __m256i z     = sub( evens, odds );
+    // columns c and c + 1, 32-bit neighbours, are the last stage
+    absSum = _mm256_add_epi32( absSum, xMaxAbsOfNeighbours32_AVX2( x ) );
+    absSum = _mm256_add_epi32( absSum, xMaxAbsOfNeighbours32_AVX2( z ) );
+    if( k == 0 )
     {
-      const Pel* rowB = b + 2 * i * bStride;
-      rows = _mm_add_epi16( rows, _mm_unpacklo_epi64( _mm_loadl_epi64( ( const __m128i* ) rowB ), _mm_loadl_epi64( ( const __m128i* ) ( rowB + bStride ) ) ) );
+      dc = _mm_cvtsi128_si32( _mm256_castsi256_si128( x ) ) + _mm256_extract_epi32( x, 1 );   // row 0: the column sums
     }
-    r[i] = _mm256_cvtepi16_epi32( rows );
   }
-  r01 = r[0];
-  r23 = r[1];
-}
-
-// The lane sums of the PSY_NUM_GROUPS_4x4 registers masked, in lanes 0 ... 2 (lane 3: 0). As in psySumLanes6_AVX2, two
-// rounds of horizontal adds leave each group's half-sums side by side; the halves are then added.
-static inline __m128i psySumLanes3_AVX2( const __m256i masked[PSY_NUM_GROUPS_4x4] )
-{
-  static_assert( PSY_NUM_GROUPS_4x4 == 3, "three group sums and a zero lane" );
-  const __m256i pairs01 = _mm256_hadd_epi32( masked[0], masked[1] );
-  const __m256i pairs2  = _mm256_hadd_epi32( masked[2], _mm256_setzero_si256() );
-  const __m256i halves  = _mm256_hadd_epi32( pairs01, pairs2 );
-  return _mm_add_epi32( _mm256_castsi256_si128( halves ), _mm256_extracti128_si256( halves, 1 ) );
-}
-
-// the PSY_NUM_GROUPS_4x4 group sums of the 4x4 block in rows r01 / r23, in lanes 0 ... 2 (lane 3: 0)
-static inline __m128i psyGroupSumsRows4x4_AVX2( const __m256i r01, const __m256i r23 )
-{
-  __m256i abs0, abs1;
-  psyAbsTransform4x4_AVX2( r01, r23, abs0, abs1 );
-  __m256i masked[PSY_NUM_GROUPS_4x4];
-  for( int g = 0; g < PSY_NUM_GROUPS_4x4; g++ )
-  {
-    const int32_t* keep  = PSY_GROUPS_4x4.keep[g];   // row v of the mask at keep + 4 * v
-    const __m256i  keep0 = _mm256_inserti128_si256( _mm256_castsi128_si256( _mm_load_si128( ( const __m128i* ) keep ) ), _mm_load_si128( ( const __m128i* ) ( keep + 8 ) ), 1 );
-    const __m256i  keep1 = _mm256_inserti128_si256( _mm256_castsi128_si256( _mm_load_si128( ( const __m128i* ) ( keep + 4 ) ) ), _mm_load_si128( ( const __m128i* ) ( keep + 12 ) ), 1 );
-    masked[g] = _mm256_add_epi32( _mm256_and_si256( abs0, keep0 ), _mm256_and_si256( abs1, keep1 ) );
-  }
-  return psySumLanes3_AVX2( masked );
-}
-
-// psy-rd's group sums of a 4x4 block (RdCost::m_psyGroupSums4x4): per group of PSY_GROUPS_4x4 the L1 of the block's
-// transform coefficients, of a or of a + b. One transform.
-static void psyGroupSums4x4_AVX2( const Pel* a, ptrdiff_t aStride, const Pel* b, ptrdiff_t bStride, int64_t sums[PSY_NUM_GROUPS_4x4] )
-{
-  __m256i r01, r23;
-  psyLoadRows4x4_AVX2( a, aStride, b, bStride, r01, r23 );
-  alignas( 16 ) int32_t laneSums[4];
-  _mm_store_si128( ( __m128i* ) laneSums, psyGroupSumsRows4x4_AVX2( r01, r23 ) );
-  for( int g = 0; g < PSY_NUM_GROUPS_4x4; g++ )
-  {
-    sums[g] = laneSums[g];
-  }
-}
-
-// psy-rd's grouped band difference of a 4x4 block (RdCost::m_psyGroupDiff4x4), as the 8x8 version. The source's three
-// sums are read with a masked load: the fourth lane is not read (it may lie past the table's end) and is 0, as the
-// block's.
-static int64_t psyGroupDiff4x4_AVX2( const Pel* rec, ptrdiff_t recStride, const Pel* resi, ptrdiff_t resiStride, const int32_t orgGroups[PSY_NUM_GROUPS_4x4], int64_t* recL1 )
-{
-  __m256i r01, r23;
-  psyLoadRows4x4_AVX2( rec, recStride, resi, resiStride, r01, r23 );
-  const __m128i recSums = psyGroupSumsRows4x4_AVX2( r01, r23 );
-  const __m128i orgSums = _mm_maskload_epi32( orgGroups, _mm_setr_epi32( -1, -1, -1, 0 ) );
-  return psySumRecAndDiff_SSE( recSums, _mm_abs_epi32( _mm_sub_epi32( orgSums, recSums ) ), recL1 );
-}
-
-// the 4-point transform (natural order, see hadamardRows4_AVX2) down the columns of the rows r0 ... r3
-static inline void hadamardColumns4_AVX2( __m256i& r0, __m256i& r1, __m256i& r2, __m256i& r3 )
-{
-  const __m256i sum01 = _mm256_add_epi32( r0, r1 ), diff01 = _mm256_sub_epi32( r0, r1 );
-  const __m256i sum23 = _mm256_add_epi32( r2, r3 ), diff23 = _mm256_sub_epi32( r2, r3 );
-  r0 = _mm256_add_epi32( sum01, sum23 );
-  r1 = _mm256_add_epi32( diff01, diff23 );
-  r2 = _mm256_sub_epi32( sum01, sum23 );
-  r3 = _mm256_sub_epi32( diff01, diff23 );
-}
-
-// psy-rd's 4x4 transforms of a row of blocks (RdCost::m_psyTransform4x4Tiles). Two blocks side by side at a time: a row
-// of 8 samples is one register, a block per 128-bit half, so the same butterflies transform both. Their coefficient
-// rows v = 0, 1 and v = 2, 3 are then paired per block (the C version's order v * 4 + u).
-static void psyTransform4x4Tiles_AVX2( const Pel* src, ptrdiff_t stride, int numTiles, int32_t* coefs )
-{
-  int t = 0;
-  for( ; t + 2 <= numTiles; t += 2, src += 8, coefs += 32 )
-  {
-    __m256i r0 = _mm256_cvtepi16_epi32( _mm_loadu_si128( ( const __m128i* ) src ) );
-    __m256i r1 = _mm256_cvtepi16_epi32( _mm_loadu_si128( ( const __m128i* ) ( src + stride ) ) );
-    __m256i r2 = _mm256_cvtepi16_epi32( _mm_loadu_si128( ( const __m128i* ) ( src + 2 * stride ) ) );
-    __m256i r3 = _mm256_cvtepi16_epi32( _mm_loadu_si128( ( const __m128i* ) ( src + 3 * stride ) ) );
-    hadamardColumns4_AVX2( r0, r1, r2, r3 );   // register v: the vertical frequency v
-    r0 = hadamardRows4_AVX2( r0 );             // lane u of each half: the horizontal frequency u
-    r1 = hadamardRows4_AVX2( r1 );
-    r2 = hadamardRows4_AVX2( r2 );
-    r3 = hadamardRows4_AVX2( r3 );
-    _mm256_storeu_si256( ( __m256i* ) coefs,          _mm256_permute2x128_si256( r0, r1, 0x20 ) );
-    _mm256_storeu_si256( ( __m256i* ) ( coefs + 8 ),  _mm256_permute2x128_si256( r2, r3, 0x20 ) );
-    _mm256_storeu_si256( ( __m256i* ) ( coefs + 16 ), _mm256_permute2x128_si256( r0, r1, 0x31 ) );
-    _mm256_storeu_si256( ( __m256i* ) ( coefs + 24 ), _mm256_permute2x128_si256( r2, r3, 0x31 ) );
-  }
-  if( t < numTiles )   // the last block of an odd count
-  {
-    RdCost::xPsyTransform4x4Tiles( src, stride, 1, coefs );
-  }
-}
-
-// psy-rd's group sums of a 4x4 block from its transform (RdCost::m_psyTileGroupSums4x4): rows v = 0, 1 and v = 2, 3
-// of the coefficients are one register each, masked by the same rows of the masks
-static void psyTileGroupSums4x4_AVX2( const int32_t* coefs, int32_t sums[PSY_NUM_GROUPS_4x4] )
-{
-  const __m256i abs01 = _mm256_abs_epi32( _mm256_loadu_si256( ( const __m256i* ) coefs ) );
-  const __m256i abs23 = _mm256_abs_epi32( _mm256_loadu_si256( ( const __m256i* ) ( coefs + 8 ) ) );
-  __m256i masked[PSY_NUM_GROUPS_4x4];
-  for( int g = 0; g < PSY_NUM_GROUPS_4x4; g++ )
-  {
-    masked[g] = _mm256_add_epi32( _mm256_and_si256( abs01, _mm256_load_si256( ( const __m256i* ) PSY_GROUPS_4x4.keep[g] ) ),
-                                  _mm256_and_si256( abs23, _mm256_load_si256( ( const __m256i* ) ( PSY_GROUPS_4x4.keep[g] + 8 ) ) ) );
-  }
-  _mm_maskstore_epi32( sums, _mm_setr_epi32( -1, -1, -1, 0 ), psySumLanes3_AVX2( masked ) );
-}
-
-// psy-rd's group sums of the 8x8 block made of four 4x4 quarters (RdCost::m_psyTileGroupSums8x8; see
-// RdCost::xPsyTileGroupSums8x8 for the butterflies): per quarter two registers (its rows vLow = 0, 1 and 2, 3), 16
-// butterflies over the 8 registers of the four transforms, then the masked sums of PSY_QUARTER_MASKS_8x8
-static void psyTileGroupSums8x8_AVX2( const int32_t* topLeft, const int32_t* topRight, const int32_t* bottomLeft, const int32_t* bottomRight, int32_t sums[PSY_NUM_GROUPS] )
-{
-  __m256i absRegs[8];   // register 2 q + k: quarter q = 2 vHigh + uHigh, rows 2 k and 2 k + 1
-  for( int k = 0; k < 2; k++ )
-  {
-    const __m256i tl         = _mm256_loadu_si256( ( const __m256i* ) ( topLeft + 8 * k ) );
-    const __m256i tr         = _mm256_loadu_si256( ( const __m256i* ) ( topRight + 8 * k ) );
-    const __m256i bl         = _mm256_loadu_si256( ( const __m256i* ) ( bottomLeft + 8 * k ) );
-    const __m256i br         = _mm256_loadu_si256( ( const __m256i* ) ( bottomRight + 8 * k ) );
-    const __m256i topSum     = _mm256_add_epi32( tl, tr ), topDiff    = _mm256_sub_epi32( tl, tr );
-    const __m256i bottomSum  = _mm256_add_epi32( bl, br ), bottomDiff = _mm256_sub_epi32( bl, br );
-    absRegs[0 + k] = _mm256_abs_epi32( _mm256_add_epi32( topSum, bottomSum ) );     // vHigh 0, uHigh 0
-    absRegs[2 + k] = _mm256_abs_epi32( _mm256_add_epi32( topDiff, bottomDiff ) );   // vHigh 0, uHigh 1
-    absRegs[4 + k] = _mm256_abs_epi32( _mm256_sub_epi32( topSum, bottomSum ) );     // vHigh 1, uHigh 0
-    absRegs[6 + k] = _mm256_abs_epi32( _mm256_sub_epi32( topDiff, bottomDiff ) );   // vHigh 1, uHigh 1
-  }
-  const __m256i acc[PSY_NUM_GROUPS] = { psyGroupLanes8x8_AVX2<PsyQuarterMasks8x8, 0>( absRegs ), psyGroupLanes8x8_AVX2<PsyQuarterMasks8x8, 1>( absRegs ),
-                                        psyGroupLanes8x8_AVX2<PsyQuarterMasks8x8, 2>( absRegs ), psyGroupLanes8x8_AVX2<PsyQuarterMasks8x8, 3>( absRegs ),
-                                        psyGroupLanes8x8_AVX2<PsyQuarterMasks8x8, 4>( absRegs ), psyGroupLanes8x8_AVX2<PsyQuarterMasks8x8, 5>( absRegs ) };
-  __m128i sums0123, sums45;
-  psySumLanes6_AVX2( acc, sums0123, sums45 );
-  _mm_storeu_si128( ( __m128i* ) sums, sums0123 );
-  _mm_storel_epi64( ( __m128i* ) ( sums + 4 ), sums45 );
+  return ( ( int( xSumOfValues32_AVX2( absSum ) ) + 2 ) >> 2 ) - ( ( dc + 2 ) >> 2 );
 }
 #endif
+
+template<X86_VEXT vext, int N>
+static inline int acEnergySamples_SIMD( const Pel* src, const ptrdiff_t stride )
+{
+#ifdef USE_AVX2
+  if( vext >= AVX2 && N == 8 )
+  {
+    return acEnergy8x8Samples_AVX2( src, stride );
+  }
+#endif
+  return N == 8 ? acEnergy8x8Samples_SSE( src, stride ) : acEnergy4x4Samples_SSE( src, stride );
+}
+
+template<X86_VEXT vext, int N>
+static inline int acEnergyWithResi_SIMD( const Pel* a, const ptrdiff_t aStride, const Pel* b, const ptrdiff_t bStride )
+{
+#ifdef USE_AVX2
+  if( vext >= AVX2 && N == 8 )
+  {
+    return acEnergy8x8WithResi_AVX2( a, aStride, b, bStride );
+  }
+#endif
+  return N == 8 ? acEnergy8x8WithResi_SSE( a, aStride, b, bStride ) : acEnergy4x4WithResi_SSE( a, aStride, b, bStride );
+}
+
+template<X86_VEXT vext, int N, bool withResi>
+static int64_t acEnergyGapTiles_SIMD( const int32_t* orgEnergies, const ptrdiff_t orgEnergyStride, const int orgEnergyStep, const Pel* rec, const ptrdiff_t recStride, const Pel* resi, const ptrdiff_t resiStride, const int width, const int height )
+{
+  int64_t energyGap = 0;
+  for( int y = 0; y + N <= height; y += N, orgEnergies += orgEnergyStride )
+  {
+    for( int x = 0, i = 0; x + N <= width; x += N, i += orgEnergyStep )
+    {
+      const int recEnergy = withResi ? acEnergyWithResi_SIMD<vext, N>( rec + y * recStride + x, recStride, resi + y * resiStride + x, resiStride )
+                                     : acEnergySamples_SIMD<vext, N>( rec + y * recStride + x, recStride );
+      energyGap += abs( orgEnergies[i] - recEnergy );
+    }
+  }
+  return energyGap;
+}
+
+template<X86_VEXT vext>
+static int64_t acEnergyGap_SIMD( const int32_t* orgEnergies, ptrdiff_t orgEnergyStride, int orgEnergyStep, const Pel* rec, ptrdiff_t recStride, const Pel* resi, ptrdiff_t resiStride, int width, int height )
+{
+  if( width >= 8 && height >= 8 )
+  {
+    return resi ? acEnergyGapTiles_SIMD<vext, 8, true >( orgEnergies, orgEnergyStride, orgEnergyStep, rec, recStride, resi, resiStride, width, height )
+                : acEnergyGapTiles_SIMD<vext, 8, false>( orgEnergies, orgEnergyStride, orgEnergyStep, rec, recStride, resi, resiStride, width, height );
+  }
+  return resi ? acEnergyGapTiles_SIMD<vext, 4, true >( orgEnergies, orgEnergyStride, orgEnergyStep, rec, recStride, resi, resiStride, width, height )
+              : acEnergyGapTiles_SIMD<vext, 4, false>( orgEnergies, orgEnergyStride, orgEnergyStep, rec, recStride, resi, resiStride, width, height );
+}
+
+template<X86_VEXT vext, int N>
+static void acTileEnergiesN_SIMD( const Pel* src, const ptrdiff_t stride, const int step, const int numTiles, int32_t* energies )
+{
+  for( int i = 0; i < numTiles; i++ )
+  {
+    energies[i] = acEnergySamples_SIMD<vext, N>( src + i * step, stride );
+  }
+}
+
+template<X86_VEXT vext>
+static void acTileEnergies_SIMD( const Pel* src, ptrdiff_t stride, int tile, int step, int numTiles, int32_t* energies )
+{
+  if( tile == 8 )
+  {
+    acTileEnergiesN_SIMD<vext, 8>( src, stride, step, numTiles, energies );
+  }
+  else
+  {
+    acTileEnergiesN_SIMD<vext, 4>( src, stride, step, numTiles, energies );
+  }
+}
 
 template <X86_VEXT vext>
 void RdCost::_initRdCostX86()
@@ -3923,13 +3705,15 @@ void RdCost::_initRdCostX86()
   m_afpDistortFunc[0][DF_HAD_STOP_fast] = RdCost::xGetHADs_SIMD<vext, true, true>;
 
   m_afpDistortFunc[0][DF_HAD_2SAD ]     = RdCost::xGetHAD2SADs_SIMD<vext>;
-  m_afpDistortFunc[0][DF_SAD_WITH_MASK] = xGetSADwMask_SIMD<vext>;
 
   m_fxdWtdPredPtr = fixWeightedSSE_SIMD <vext>;
   m_bvBitsLineIBC = bvBitsLine_SIMD<vext>;
 
   m_afpDistortFuncX5[0] = xGetSADX5_8xN_SIMD <vext>;
   m_afpDistortFuncX5[1] = xGetSADX5_16xN_SIMD_X86<vext>;
+
+  m_acEnergyGap    = acEnergyGap_SIMD<vext>;
+  m_acTileEnergies = acTileEnergies_SIMD<vext>;
 
 #ifdef USE_AVX2
   if( vext >= AVX2 )
@@ -3939,15 +3723,6 @@ void RdCost::_initRdCostX86()
     m_afpSadFourPositions[5] = xGetFourSads_AVX2<32>;
     m_afpSadFourPositions[6] = xGetFourSads_AVX2<64>;
     m_afpSadFourPositions[7] = xGetFourSads_AVX2<128>;
-    m_psyBand8x8             = psyBand8x8_AVX2;
-    m_psyBand4x4             = psyBand4x4_AVX2;
-    m_psyGroupSums8x8        = psyGroupSums8x8_AVX2;
-    m_psyGroupSums4x4        = psyGroupSums4x4_AVX2;
-    m_psyGroupDiff8x8        = psyGroupDiff8x8_AVX2;
-    m_psyGroupDiff4x4        = psyGroupDiff4x4_AVX2;
-    m_psyTransform4x4Tiles   = psyTransform4x4Tiles_AVX2;
-    m_psyTileGroupSums4x4    = psyTileGroupSums4x4_AVX2;
-    m_psyTileGroupSums8x8    = psyTileGroupSums8x8_AVX2;
   }
 #endif
 }

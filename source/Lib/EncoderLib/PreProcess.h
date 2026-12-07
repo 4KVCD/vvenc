@@ -53,6 +53,8 @@ POSSIBILITY OF SUCH DAMAGE.
 #include "GOPCfg.h"
 #include "BitAllocation.h"
 #include "CommonLib/MCTF.h"
+#include <array>
+#include <deque>
 #include <map>
 
 //! \ingroup EncoderLib
@@ -69,14 +71,21 @@ class PreProcess : public EncStage
     GOPCfg          m_gopCfg;
     int             m_lastPoc;
     // adaptive intra refresh: pictures held ahead of the GOP structure (a GOP plus one, so that a cut anywhere in
-    // the next GOP is confirmed before that GOP is laid out); 0 = off, GOP entries are handed out on arrival
+    // the next GOP is confirmed before that GOP is laid out); 0 = no cut detection, GOP entries are handed out on arrival
     int             m_lookahead   = 0;
     int             m_lastSeenPoc = std::numeric_limits<int>::min();   // newest picture the cut detector has seen
+    std::deque<int> m_shotStarts;   // the cuts of the last GOP, ascending: a cut back to the shot before one of them is no new scene
+    // adaptive intra refresh in the final pass of a two-pass encode: no detection, the first pass's cuts by picture
+    // (states as in TRCPassStats::sceneCut) are replayed, the next one to hand the GOP structure is m_nextReplayCut
+    bool                               m_replayCuts = false;
+    std::map<int, int>                 m_firstPassCuts;
+    std::map<int, int>::const_iterator m_nextReplayCut;
     // adaptive intra refresh: whether an I picture pays at a cut or a slice type adaptation candidate is decided from
-    // a motion search on low-resolution luma (the MCTF's integer search) against a DC-intra estimate
-    MCTF            m_motionSearch;
-    VVEncCfg        m_motionSearchCfg;                         // its configuration (MCTF keeps a pointer to it)
-    PelStorage      m_halfRes;                                 // half resolution luma, a stage of the downsampling
+    // a motion search on low-resolution luma (MCTF's integer search) against a DC-intra estimate
+    MotionSearch    m_motionSearch;
+    VVEncCfg        m_motionSearchCfg;                         // its configuration (the search keeps a pointer to it)
+    // quarter, eighth and sixteenth resolution luma by POC, made on first use, freed once the picture has left the list
+    std::map<int, std::array<PelStorage, 3>> m_lowRes;
     std::map<std::pair<int, int>, double> m_predCosts;      // prediction error by (POC, reference POC)
     std::map<int, double>                 m_dcIntraCosts;   // DC-intra estimate by POC
     bool            m_isHighRes;
@@ -85,7 +94,6 @@ class PreProcess : public EncStage
     bool            m_doVisAct;
     bool            m_doVisActQpa;
     bool            m_cappedCQF;
-    bool            m_fitsLostGrain;   // the film grain SEI is fitted to the grain the coding lost (EncGOP::xFitsLostGrain)
 
     // Scene cut detection for the film grain analysis: the luma histogram of the previous picture and its distance to
     // the one before it, the picture's shared data (it is marked once the next picture confirms the cut) and the
@@ -101,7 +109,7 @@ class PreProcess : public EncStage
     PreProcess( MsgLog& _m );
     virtual ~PreProcess();
 
-    void init( const VVEncCfg& encCfg, bool isFinalPass, NoMallocThreadPool* threadPool );
+    void init( const VVEncCfg& encCfg, bool isFinalPass, NoMallocThreadPool* threadPool, const std::map<int, int>* firstPassCuts );
 
     const GOPCfg* getGOPCfg() const { return &m_gopCfg; };
     int           lookahead() const { return m_lookahead; }
@@ -121,11 +129,12 @@ class PreProcess : public EncStage
     void     xGetTemporalActivity ( Picture* curPic, const Picture* refPic1, const Picture* refPic2, VisAct& va ) const;
     void     xDetectSTA           ( Picture* pic, const PicList& picList );
     void     xDetectScc           ( Picture* pic ) const;
-    void     xGetPsyStableShare   ( Picture* pic, const PicList& picList ) const;
     void     xDisableTempDown     ( Picture* pic, const PicList& picList, const int thresh = INT32_MAX );
     void     xDetectSceneCut      ( Picture* pic, const PicList& picList );
     void     xAdaptiveIntraCut    ( const Picture* pic, const PicList& picList, bool histCut );
-    void     xMakeLowRes          ( const Picture* pic );
+    bool     xCutReturnsToShot    ( const Picture* cutPic, const PicList& picList );
+    void     xReplayCuts          ( int nextPoc );
+    std::array<PelStorage, 3>& xLowRes( const Picture* pic );
     double   xPredCost            ( const Picture* cur, const Picture* ref );
     double   xDcIntraCost         ( const Picture* pic );
     bool     xIntraPays           ( const Picture* pic, const Picture* ref );

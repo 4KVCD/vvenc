@@ -50,6 +50,7 @@ POSSIBILITY OF SUCH DAMAGE.
 
 #include "vvenc/version.h"
 #include "RateCtrl.h"
+#include "EncSlice.h"
 #include "CommonLib/Picture.h"
 
 #include <cmath>
@@ -80,7 +81,6 @@ EncRCSeq::EncRCSeq()
   lastIntraQP         = 0;
   lastIntraSM         = 0.0;
   scRelax             = false;
-  flatInterQP         = false;
   bitDepth            = 0;
 }
 
@@ -133,7 +133,7 @@ void EncRCSeq::updateGopQpCorrection (const int levelQP, const uint16_t visAct)
 {
   const uint16_t vaMin = 1u << (bitDepth - 6);
   const double clipVal = (visAct > 0 && visAct < vaMin + 48 ? 0.25 * (visAct - vaMin) : 12.0); // as in EncRCPic::updateAfterPicture()
-  uint64_t actualBits  = 0, targetBits = 0;
+  uint64_t actualBits  = gopQpCorrectionPrior, targetBits = gopQpCorrectionPrior;
   double correction    = 0.0;
 
   for (int l = 0; l < 8; l++)
@@ -226,8 +226,7 @@ void EncRCPic::clipTargetQP (std::list<std::shared_ptr<EncRCPic>>& listPreviousP
     }
     if ((*it)->frameLevel == frameLevel - 1 && (*it)->picQP >= 0) // last temporal level
     {
-      // FlatInterQP codes every inter picture at one QP: no level is held above the I picture's QP
-      lastPrevTLQP = (frameLevel == 1 ? ((*it)->picQP * 3) >> 2 : (encRCSeq->flatInterQP ? (*it)->picQP : std::max<int> (encRCSeq->lastIntraQP, (*it)->picQP)));
+      lastPrevTLQP = (frameLevel == 1 ? ((*it)->picQP * 3) >> 2 : std::max<int> (encRCSeq->lastIntraQP, (*it)->picQP));
     }
     if ((*it)->frameLevel == 1 && frameLevel == 0 && refreshParams && lastCurrTLQP < 0)
     {
@@ -255,14 +254,14 @@ void EncRCPic::clipTargetQP (std::list<std::shared_ptr<EncRCPic>>& listPreviousP
 
     qp = Clip3 (lastCurrTLQP - clipRange, std::min (MAX_QP, lastCurrTLQP + (refreshParams ? (refrIncrFac * clipRange) >> 1 : clipRange)), qp);
   }
-  if (lastPrevTLQP >= 0) // prevent QP from being lower than QPs at lower temporal level (FlatInterQP: equal is allowed)
+  if (lastPrevTLQP >= 0) // prevent QP from being lower than QPs at lower temporal level
   {
     // CuTreePicStrength: the QPs here are levels, the QPs before the CU tree's picture offsets, and one level serves
     // all temporal levels of a GOP (the offsets order them). Held at or above the level of the temporal level below,
     // the upper temporal levels could follow the bit budget up but never down: each GOP kept its key pictures' level
     if (!encRCSeq->picQpFromCuTree || frameLevel <= 1)
     {
-      qp = Clip3 (std::min (MAX_QP, lastPrevTLQP + (encRCSeq->flatInterQP && frameLevel >= 2 ? 0 : 1)), MAX_QP, qp);
+      qp = Clip3 (std::min (MAX_QP, lastPrevTLQP + 1), MAX_QP, qp);
     }
   }
   else if (encRCSeq->lastIntraQP >= -1 && (frameLevel == 1 || frameLevel == 2))
@@ -368,17 +367,34 @@ void RateCtrl::init( const VVEncCfg& encCfg )
   encRCSeq = new EncRCSeq;
   encRCSeq->create( m_pcEncCfg->m_RCNumPasses == 2, m_pcEncCfg->m_LookAhead == 1, m_pcEncCfg->m_RCTargetBitrate, m_pcEncCfg->m_RCMaxBitrate, (double)m_pcEncCfg->m_FrameRate / m_pcEncCfg->m_FrameScale,
                     m_pcEncCfg->m_IntraPeriod, m_pcEncCfg->m_GOPSize, m_pcEncCfg->m_internalBitDepth[CH_L], getFirstPassStats() );
-  encRCSeq->picQpFromCuTree = m_pcEncCfg->m_cuTreePicScale > 0.0;
-  encRCSeq->flatInterQP = m_pcEncCfg->m_flatInterQP;
+  encRCSeq->picQpFromCuTree = m_pcEncCfg->m_cuTreePicScale > 0.0 || ( m_pcEncCfg->useTplQps() && m_pcEncCfg->m_RCNumPasses == 2 );
+  if( m_pcEncCfg->useTplQps() && m_pcEncCfg->m_RCNumPasses == 2 )
+  {
+    // Tune grain / film: the first GOP's model error came back whole in GOP 1 (crowd_run +37 % bits, +1 dB), as the
+    // QP-to-bits slope is ~1.5x the model's. One average GOP's bits in both sums halves the first steps (+16 %) and
+    // fades as the counts grow; a constant gain on every step instead damped the start less and undershot the rate.
+    encRCSeq->gopQpCorrectionPrior = uint64_t( (double) encRCSeq->targetRate * encRCSeq->gopSize / encRCSeq->frameRate + 0.5 );
+  }
 }
 
-// Index of the first-pass CTU QP memory of the I picture at poc: the first pass stores one block per I picture after
-// POC 0, in coding (= POC) order (BitAllocation). -1 if the first pass coded no I picture at poc. Counted rather than
-// poc / IntraPeriod, which is wrong once the slice type adaptation adds I pictures or POC0IDR leaves POC 0 without one.
-int RateCtrl::getIntraPQPAIndex( int poc ) const
+// Second pass: the first-pass CTU QP memory block for the I picture at poc, -1 if none. The first pass stores a block
+// at each I picture after POC 0 with the QP reductions of the period ending there (BitAllocation::applyQPAdaptationSlice),
+// so the I picture reads the block of the next first-pass I picture: the period it starts.
+int RateCtrl::getIntraPQPAIndex( const int poc ) const
 {
-  const auto it = std::lower_bound( m_intraPQPAPocs.begin(), m_intraPQPAPocs.end(), poc );
-  return it != m_intraPQPAPocs.end() && *it == poc ? int( it - m_intraPQPAPocs.begin() ) : -1;
+  int index = 0;
+  for( const auto& stats : m_listRCFirstPassStats ) // sorted by POC in xProcessFirstPassData
+  {
+    if( stats.isIntra && stats.poc > 0 )
+    {
+      if( stats.poc > poc )
+      {
+        return index;
+      }
+      index++;
+    }
+  }
+  return -1;
 }
 
 int RateCtrl::getBaseQP()
@@ -458,6 +474,7 @@ int RateCtrl::xGetBaseQP( const std::list<TRCPassStats>& firstPassData ) const
 
 void RateCtrl::setRCPass(const VVEncCfg& encCfg, const int pass, const char* statsFName)
 {
+  const bool isNewPass = ( pass != rcPass ); // EncLib::initPass may set the same pass again
   m_pcEncCfg    = &encCfg;
   rcPass        = pass;
   rcIsFinalPass = (pass >= m_pcEncCfg->m_RCNumPasses - 1);
@@ -477,6 +494,20 @@ void RateCtrl::setRCPass(const VVEncCfg& encCfg, const int pass, const char* sta
 #else
   CHECK( statsFName != nullptr && strlen( statsFName ) > 0, "reading/writing rate control statistics file not supported, please compile with json enabled" );
 #endif
+
+  // Tune grain / film (TPL levels, two-pass): at the same QP the final pass spends about 0.65x the first pass's bits
+  // (8 encodes, 0.53-0.76; stock is similar, but there the base-QP guess only sets the start). The base QP (xGetBaseQP)
+  // sets the QP of the CU tree's analysis, and so the depth of the levels' pyramid, and the first GOP's level; from the
+  // first pass's own bits both came out 2-4 QP high. Scaled before the
+  // downsampling adjustment (the first pass's statistics scaled, with the same rounding).
+  if( isNewPass && rcIsFinalPass && encCfg.useTplQps() && encCfg.m_RCNumPasses == 2 )
+  {
+    static constexpr double TUNE_FIRST_PASS_BIT_RATIO = 0.65;
+    for( auto& stat : m_listRCFirstPassStats )
+    {
+      stat.numBits = std::max( 1u, uint32_t( stat.numBits * TUNE_FIRST_PASS_BIT_RATIO + 0.5 ) );
+    }
+  }
 
   if (rcIsFinalPass && (encCfg.m_FirstPassMode > 2))
   {
@@ -518,6 +549,10 @@ void RateCtrl::writeStatsHeader()
   {
     header[ "AdaptiveIntra" ] = (int)m_pcEncCfg->m_adaptiveIntra;   // it changes the GOP structure; absent means off
   }
+  if( m_pcEncCfg->useTplQps() && m_pcEncCfg->m_RCNumPasses == 2 )
+  {
+    header[ "TunePicQpLevels" ] = 1;   // the tune's TPL QPs are levels; absent means slice QPs
+  }
   m_rcStatsFHandle << header << std::endl;
 }
 
@@ -549,7 +584,19 @@ void RateCtrl::readStatsHeader()
   if( header[ "GOPSize" ]      != m_pcEncCfg->m_GOPSize )      msg.log( VVENC_WARNING, "WARNING: wrong GOP size in rate control statistics file\n" );
   if( header[ "IntraPeriod" ]  != m_pcEncCfg->m_IntraPeriod )  msg.log( VVENC_WARNING, "WARNING: wrong intra period in rate control statistics file\n" );
   const int adaptiveIntra = header.find( "AdaptiveIntra" ) != header.end() && header[ "AdaptiveIntra" ].is_number() ? header[ "AdaptiveIntra" ].get<int>() : 0;
-  if( adaptiveIntra            != m_pcEncCfg->m_adaptiveIntra ) msg.log( VVENC_WARNING, "WARNING: wrong adaptive intra refresh mode in rate control statistics file\n" );
+  if( adaptiveIntra            != m_pcEncCfg->m_adaptiveIntra )
+  {
+    // the final pass takes its GOP structure from the first pass's scene cuts (mode 1), or has none of them to take
+    THROW( "adaptive intra refresh mode in rate control statistics file differs from the encoder's" );
+  }
+  // a first pass run without the tune (--tune missing in one of the two calls) logged slice QPs, which this pass would
+  // read as the tune's picture QP levels, or the other way round: several QP off
+  const bool tplLevels = header.find( "TunePicQpLevels" ) != header.end();
+  if( tplLevels != ( m_pcEncCfg->useTplQps() && m_pcEncCfg->m_RCNumPasses == 2 ) )
+  {
+    THROW( "rate control statistics file: the first pass ran " << ( tplLevels ? "with" : "without" ) << " a tune (grain, film), this pass "
+           << ( tplLevels ? "without" : "with" ) << " one; set the same --tune in both passes" );
+  }
 }
 #endif // VVENC_ENABLE_THIRDPARTY_JSON
 
@@ -598,6 +645,10 @@ void RateCtrl::storeStatsData( TRCPassStats statsData )
     data[ "spVisAct" ] = statsData.spVisAct;
     statsData.spVisAct = data[ "spVisAct" ];
   }
+  if( statsData.sceneCut )
+  {
+    data[ "cut" ] = statsData.sceneCut;   // only with adaptive intra refresh mode 1, on its cut pictures
+  }
 
   if( m_rcStatsFHandle.is_open() )
   {
@@ -635,7 +686,8 @@ void RateCtrl::storeStatsData( TRCPassStats statsData )
                                                     data[ "scType" ],
                                                     statsData.spVisAct,
                                                     statsData.motionEstError,
-                                                    statsData.minNoiseLevels
+                                                    statsData.minNoiseLevels,
+                                                    statsData.sceneCut
                                                     ) );
   }
   m_numPicStatsTotal++;
@@ -683,6 +735,12 @@ void RateCtrl::readStatsFile()
       CHECK( ! data[ "spVisAct" ].is_number(), "spatial visual activity in rate control statistics file must be a number" );
       spVisAct = data[ "spVisAct" ];
     }
+    int sceneCut = 0;
+    if( data.find( "cut" ) != data.end() )
+    {
+      CHECK( ! data[ "cut" ].is_number() || data[ "cut" ] < 0 || data[ "cut" ] > 3, "scene cut state in rate control statistics file must be a number from 0 to 3" );
+      sceneCut = data[ "cut" ];
+    }
     m_listRCFirstPassStats.push_back( TRCPassStats( data[ "poc" ],
                                                     data[ "qp" ],
                                                     data[ "lambda" ],
@@ -697,7 +755,8 @@ void RateCtrl::readStatsFile()
                                                     data[ "scType" ],
                                                     spVisAct,
                                                     0, // motionEstError
-                                                    minNoiseLevels
+                                                    minNoiseLevels,
+                                                    sceneCut
                                                     ) );
     if( data.find( "pqpaStats" ) != data.end() )
     {
@@ -872,19 +931,6 @@ void RateCtrl::xProcessFirstPassData( const bool flush, const int poc )
   CHECK( m_listRCFirstPassStats.size() == 0, "No data available from the first pass!" );
 
   m_listRCFirstPassStats.sort( []( const TRCPassStats& a, const TRCPassStats& b ) { return a.poc < b.poc; } );
-
-  if( m_pcEncCfg->m_RCNumPasses == 2 )
-  {
-    // the first pass's intra pictures after POC 0 in POC order, for getIntraPQPAIndex
-    m_intraPQPAPocs.clear();
-    for( const auto& stats : m_listRCFirstPassStats )
-    {
-      if( stats.isIntra && stats.poc > 0 )
-      {
-        m_intraPQPAPocs.push_back( stats.poc );
-      }
-    }
-  }
 
   if ( flush || !m_pcEncCfg->m_LookAhead )
   {
@@ -1249,9 +1295,25 @@ void RateCtrl::addRCPassStats( const int poc,
                                const SceneType scType,
                                int spVisAct,
                                const uint16_t motEstError,
-                               const uint8_t minNoiseLevels[ QPA_MAX_NOISE_LEVELS ] )
+                               const uint8_t minNoiseLevels[ QPA_MAX_NOISE_LEVELS ],
+                               const int sceneCut )
 {
-  storeStatsData (TRCPassStats (poc, qp, lambda, visActY, numBits, psnrY, isIntra, tempLayer + int (!isIntra), isStartOfIntra, isStartOfGop, gopNum, scType, spVisAct, motEstError, minNoiseLevels));
+  storeStatsData (TRCPassStats (poc, qp, lambda, visActY, numBits, psnrY, isIntra, tempLayer + int (!isIntra), isStartOfIntra, isStartOfGop, gopNum, scType, spVisAct, motEstError, minNoiseLevels, sceneCut));
+}
+
+// Adaptive intra refresh mode 1: the scene cuts the first pass found, by picture, with their outcome (1 a scene starts,
+// 2 and a GOP, 3 and an intra period), so that the final pass codes the same GOP structure.
+std::map<int, int> RateCtrl::getFirstPassSceneCuts() const
+{
+  std::map<int, int> cuts;
+  for( const TRCPassStats& stats : m_listRCFirstPassStats )
+  {
+    if( stats.sceneCut )
+    {
+      cuts[ stats.poc ] = stats.sceneCut;
+    }
+  }
+  return cuts;
 }
 
 void RateCtrl::updateAfterPicEncRC( const Picture* pic )
@@ -1294,8 +1356,13 @@ void RateCtrl::initRateControlPic( Picture& pic, Slice* slice, int& qp, double& 
           const double sqrOfResRatio = std::min( 1.0, double( m_pcEncCfg->m_SourceWidth * m_pcEncCfg->m_SourceHeight ) / ( 3840.0 * 2160.0 ) );
           const int firstPassSliceQP = it->qp;
           // CuTreePicStrength: the QPs here are levels, in units of the coding QP, while QPstart and the base QP are
-          // in units of the configured QP, which is lower by this offset (0 without CuTreePicStrength)
-          const int codingQpOffset = m_pcEncCfg->m_QP - m_pcEncCfg->m_configuredQP;
+          // in units of the configured QP, which is lower by this offset (0 without CuTreePicStrength). The tune's TPL:
+          // the levels are the QPs of the pictures nothing depends on, above the base QP by the top layer's
+          // cascade step.
+          const bool tplLevels   = m_pcEncCfg->useTplQps() && m_pcEncCfg->m_RCNumPasses == 2;
+          const int  codingQpOffset = tplLevels
+                                        ? EncSlice::getTuneLeafQP( *m_pcEncCfg, m_pcEncCfg->m_QP, 6 * ( m_pcEncCfg->m_internalBitDepth[ CH_L ] - 8 ) ) - m_pcEncCfg->m_QP
+                                        : m_pcEncCfg->m_QP - m_pcEncCfg->m_configuredQP;
           const int budgetRelaxScale = ( encRCSeq->maxGopRate + 0.5 < 2.0 * (double)encRCSeq->targetRate * encRCSeq->gopSize / encRCSeq->frameRate ? 2 : 3 ); // quarters
           const bool isRateCapperMax = ( encRCSeq->maxGopRate + 0.5 >= 3.0 * (double)encRCSeq->targetRate * encRCSeq->gopSize / encRCSeq->frameRate );
           const bool isEndOfSequence = ( it->poc >= flushPOC && flushPOC >= 0 );
@@ -1398,7 +1465,7 @@ void RateCtrl::initRateControlPic( Picture& pic, Slice* slice, int& qp, double& 
           sliceQP = int( 0.5 + d + ( it->isIntra ? 0.375 : 0.5 ) * std::max( 0.0, tmpVal + codingQpOffset - d ) + encRCSeq->qpCorrection[ frameLevel ] );
 
           const int sqp_bckp = sliceQP;
-          pic.encRCPic->clipTargetQP( getPicList(), ( m_pcEncCfg->m_LookAhead ? getBaseQP() + codingQpOffset : m_pcEncCfg->m_QP ) + ( it->isIntra ? m_pcEncCfg->m_intraQPOffset : 0 ), 5 - budgetRelaxScale,
+          pic.encRCPic->clipTargetQP( getPicList(), ( m_pcEncCfg->m_LookAhead ? getBaseQP() + codingQpOffset : m_pcEncCfg->m_QP + ( tplLevels ? codingQpOffset : 0 ) ) + ( it->isIntra ? m_pcEncCfg->m_intraQPOffset : 0 ), 5 - budgetRelaxScale,
                                   ( it->poc < encRCSeq->gopSize ? 0 : ( m_pcEncCfg->m_maxTLayer + 1 ) >> 1 ), sqrOfResRatio, sliceQP, &encRCSeq->lastAverageQP );
           
           // not with CuTreePicStrength: the CU tree's picture offset places the I picture below its level

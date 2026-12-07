@@ -64,7 +64,6 @@ public:
   GOPEntry         m_gopEntry;
   PicVisAct        m_picVA;
   bool             m_isSccWeak;
-  float            m_psyStableShare = 0.f;   // psy-rd: see PreProcess::xGetPsyStableShare
   bool             m_isSccStrong;
   bool             m_forceSCC;
   int              m_picMemorySTA;
@@ -77,6 +76,14 @@ public:
   bool             m_capIntraQp;      // CuTreePicStrength: an I picture at a change of content, see CuTree::xSetQpOffsets
   int              m_noiseFloorRaise; // at most this many QP up: the decrease the dependency model gave the picture
   int              m_picQpOffsetNoPicStrength; // CuTreePicStrength: m_picAuxQpOffset without it, for the chroma QP (EncSlice::xInitSliceLambdaQP)
+  // The tune's TPL (CuTree::xSetTplQps): the picture was analysed, and m_picAuxQpOffset is its QP
+  // against the QP of the pictures nothing depends on (EncSlice::xGetQPForPicture); the dependency of each 64x64 block
+  // against the picture's (beta), m_tplUnitsPerRow per row, empty in the temporal layers without block QPs
+  bool               m_tplAnalysed = false;
+  std::vector<float> m_tplBetas;
+  int                m_tplUnitsPerRow = 0;
+  // Film's noise gate (MCTF::filter): Essential's noisy-picture gate
+  bool               m_isNoisy = false;
 
 private:
   PelStorage       m_origBuf;
@@ -84,8 +91,6 @@ private:
   PelStorage       m_fgaFilteredBuf;   // temporally filtered picture for the film grain analysis, until analysed
   bool             m_fgaUsesFilteredBuf = false;   // the encoding filtered picture is the analysis picture
   PelStorage       m_fgaResidualBuf;   // temporal residual for the improved film grain analysis, until analysed
-  PelStorage       m_lowRes[ 3 ];      // quarter, eighth and sixteenth resolution luma, padded, for the look-ahead
-                                       //   motion search of the adaptive intra refresh
   int              m_fgaResidualWeight = 0;        // its variance relative to the grain variance, 0 without residual
   bool             m_fgaSceneCut = false;          // the picture starts a new scene (film grain analysis)
   bool             m_sceneCutStart = false;        // the picture starts a new scene (adaptive intra refresh mode 1)
@@ -144,9 +149,6 @@ public:
   PelStorage&  getFgaFilteredBuf()     { return m_fgaFilteredBuf; }
   bool&        fgaUsesFilteredBuf()    { return m_fgaUsesFilteredBuf; }
   PelStorage&  getFgaResidualBuf()     { return m_fgaResidualBuf; }
-  PelStorage&  lowRes( int level )     { return m_lowRes[ level ]; }   // 0: quarter, 1: eighth, 2: sixteenth
-  bool         hasLowRes()       const { return ! m_lowRes[ 0 ].bufs.empty(); }   // made on first use, freed with the picture
-  void         freeLowRes()            { for( auto& b : m_lowRes ) b.destroy(); }
   int&         fgaResidualWeight()     { return m_fgaResidualWeight; }
   bool&        fgaSceneCut()           { return m_fgaSceneCut; }
   bool&        sceneCutStart()         { return m_sceneCutStart; }
@@ -205,7 +207,6 @@ public:
     m_fgaResidualWeight = 0;
     m_fgaSceneCut        = false;
     m_sceneCutStart      = false;
-    freeLowRes();   // normally freed already with the previous picture
     m_fgaLastSceneCutPoc = std::numeric_limits<int>::min();
     m_fgaShotRestart     = false;
 
@@ -214,7 +215,6 @@ public:
     m_isSccStrong  = false;
     m_forceSCC     = false;
     m_picMemorySTA = 0;
-    m_psyStableShare = 0.f;
     m_cts          = yuvInBuf->cts;
     m_poc          = poc;
     m_refCount     = 0;
@@ -229,6 +229,10 @@ public:
     m_capIntraQp     = false;
     m_noiseFloorRaise = 0;
     m_picQpOffsetNoPicStrength = 0;
+    m_tplAnalysed = false;
+    m_tplBetas.clear();
+    m_tplUnitsPerRow = 0;
+    m_isNoisy = false;
     std::fill_n( m_prevShared, NUM_QPA_PREV_FRAMES, nullptr );
     std::fill_n( m_minNoiseLevels, QPA_MAX_NOISE_LEVELS, 255u );
     m_gopEntry.setDefaultGOPEntry();
@@ -244,7 +248,6 @@ public:
     pic->linkSharedBuffers( &m_origBuf, &m_filteredBuf, prevOrigBufs, this );
     pic->picVA          = m_picVA;
     pic->isSccWeak      = m_isSccWeak;
-    pic->psyStableShare = m_psyStableShare;
     pic->isSccStrong    = m_isSccStrong;
     pic->picMemorySTA   = m_picMemorySTA;
     pic->poc            = m_poc;

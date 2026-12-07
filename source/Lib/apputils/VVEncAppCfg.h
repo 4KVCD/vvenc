@@ -134,6 +134,16 @@ const std::vector<SVPair<vvencPresetMode>> PresetToEnumMap =
   { "tooltest",  vvencPresetMode::VVENC_TOOLTEST },
 };
 
+const std::vector<SVPair<vvencTuneMode>> TuneToEnumMap =
+{
+  { "none",      vvencTuneMode::VVENC_TUNE_NONE },
+  { "grain",     vvencTuneMode::VVENC_TUNE_GRAIN },
+  { "film",      vvencTuneMode::VVENC_TUNE_FILM },
+  { "0",         vvencTuneMode::VVENC_TUNE_NONE },
+  { "1",         vvencTuneMode::VVENC_TUNE_GRAIN },
+  { "2",         vvencTuneMode::VVENC_TUNE_FILM },
+};
+
 const std::vector<SVPair<vvencSegmentMode>> SegmentToEnumMap =
 {
   { "off",      vvencSegmentMode::VVENC_SEG_OFF },
@@ -251,22 +261,6 @@ const std::vector<SVPair<BitDepthAndColorSpace>> BitColorSpaceToIntMap =
   { "gray",                      YUV400_8 },
   { "yuv400_10",                 YUV400_10 },
   { "gray10",                    YUV400_10 },
-};
-
-// --tune: a set of settings for one purpose, applied at its position on the command line (as --preset)
-enum TuneMode
-{
-  TUNE_NONE  = 0,
-  TUNE_GRAIN = 1,
-};
-
-// the grain tune's CuTreePicStrength, 2.0 as the 5-bit fixed point value of m_cuTreePicStrength
-const uint8_t GRAIN_TUNE_CUTREE_PIC_STRENGTH = 64;
-
-const std::vector<SVPair<int>> TuneToIntMap =
-{
-  { "none",  TUNE_NONE },
-  { "grain", TUNE_GRAIN },
 };
 
 const std::vector<SVPair<int>> SaoToIntMap =
@@ -455,11 +449,11 @@ class VVEncAppCfg;
 
 static void setPresets( VVEncAppCfg* appcfg, vvenc_config* cfg,  int preset );
 
+static void setTune( VVEncAppCfg* appcfg, vvenc_config* cfg, int tune );
+
 static void setInputBitDepthAndColorSpace( VVEncAppCfg* appcfg, vvenc_config* cfg, int dbcs );
 
 static void setSAO( VVEncAppCfg *appcfg, vvenc_config *cfg, int saoVal );
-
-static void setTune( VVEncAppCfg *appcfg, vvenc_config *cfg, int tune );
 
 static void setColourRange( VVEncAppCfg* appcfg, vvenc_config *cfg, int colourRange );
 
@@ -480,7 +474,6 @@ public:
   std::string  m_reconFileName;                                ///< output reconstruction file
   std::string  m_RCStatsFileName;                              ///< rate control statistics file
   vvencChromaFormat m_inputFileChromaFormat    = VVENC_CHROMA_420;
-  int          m_tune                          = TUNE_NONE;    ///< the --tune given, re-applied after a later --preset
   int          m_FrameSkip                     = 0;            ///< number of skipped frames from the beginning
   bool         m_bClipInputVideoToRec709Range  = false;
   bool         m_bClipOutputVideoToRec709Range = false;
@@ -552,6 +545,7 @@ int parse( int argc, char* argv[], vvenc_config* c, std::ostream& rcOstr )
 
   IStreamToEnum<vvencMsgLevel>      toMsgLevel                   ( &c->m_verbosity,   &MsgLevelToEnumMap );
   IStreamToFunc<vvencPresetMode>    toPreset                     ( setPresets, this, c, &PresetToEnumMap,vvencPresetMode::VVENC_MEDIUM);
+  IStreamToFunc<vvencTuneMode>      toTune                       ( setTune, this, c, &TuneToEnumMap, (vvencTuneMode)c->m_tune );
   IStreamToRefVec<int>              toSourceSize                 ( { &c->m_SourceWidth, &c->m_SourceHeight }, true, 'x' );
   IStreamToRefVec<int>              toMaxPicSize                 ( { &c->m_maxPicWidth, &c->m_maxPicHeight }, true, 'x' );
   IStreamToRefVec<int>              toSarSize                    ( { &c->m_sarWidth, &c->m_sarHeight }, true, 'x' );
@@ -611,7 +605,6 @@ int parse( int argc, char* argv[], vvenc_config* c, std::ostream& rcOstr )
   IStreamToArr<char>                toSummaryPicFilenameBase      ( &c->m_summaryPicFilenameBase[0], VVENC_MAX_STRING_LEN  );
 
   IStreamToFunc<int>                toSaoWithScc                  ( setSAO, this, c, &SaoToIntMap, 0 );
-  IStreamToFunc<int>                toTune                        ( setTune, this, c, &TuneToIntMap, TUNE_NONE );
 
   IStreamToInt8                     toSliceTypeAdapt              ( &c->m_sliceTypeAdapt );
   IStreamToInt8                     toAdaptiveIntra               ( &c->m_adaptiveIntra );
@@ -629,11 +622,6 @@ int parse( int argc, char* argv[], vvenc_config* c, std::ostream& rcOstr )
   IStreamToInt8                     toFastMEBelowSkip             ( &c->m_fastMEBelowSkip );
   IStreamToInt8                     toFastAMVR                    ( &c->m_fastAMVR );
   IStreamToFixedPointU8             toCuTreeStrength              ( &c->m_cuTreeStrength, 5 );
-  IStreamToFixedPointU8             toPsyRD                       ( &c->m_psyRdStrengthVal, 6 );
-  IStreamToFixedPointU8             toPsyRDOQ                     ( &c->m_psyRdoqStrengthVal, 6 );
-  IStreamToInt8                     toFlatInterQP                 ( &c->m_flatInterQP );
-  IStreamToInt8                     toCCALFOnly                   ( &c->m_ccalfOnly );
-  IStreamToFixedPointU8             toLevelLambda                 ( &c->m_levelLambdaVal, 6 );
   IStreamToInt8                     toCuTreeBlockSize             ( &c->m_cuTreeBlockSize );
   IStreamToFixedPointU8             toCuTreePicStrength           ( &c->m_cuTreePicStrength, 5 );
   IStreamToQP                       toQP                          ( &c->m_QP, &c->m_QPFractionVal );
@@ -649,6 +637,21 @@ int parse( int argc, char* argv[], vvenc_config* c, std::ostream& rcOstr )
   IStreamToInt8                     toNumParallelGOPs             ( &c->m_numParallelGOPs );
   IStreamToFixedPointU8             toFgaStrength                 ( &c->m_fgaStrengthVal, 6 );
   IStreamToFixedPointU8             toSbbSkipThr                  ( &c->m_sbbSkipThrVal, 6 );
+  IStreamToFixedPointU8             toAcBias                      ( &c->m_acBiasVal, 4 );
+  IStreamToInt8                     toTxBias                      ( &c->m_txBias );
+  IStreamToInt8                     toSharpTx                     ( &c->m_sharpTx );
+  IStreamToInt8                     toVarianceBoostStrength       ( &c->m_varianceBoostStrength );
+  IStreamToInt8                     toVarianceOctile              ( &c->m_varianceOctile );
+  IStreamToInt8                     toVarianceBoostCurve          ( &c->m_varianceBoostCurve );
+  IStreamToFixedPointU8             toQpScaleCompressStrength     ( &c->m_qpScaleCompressStrengthVal, 4 );
+  IStreamToInt8                     toNoiseNormStrength           ( &c->m_noiseNormStrength );
+  IStreamToInt8                     toSharpness                   ( &c->m_sharpness );
+  IStreamToInt8                     toLuminanceQpBias             ( &c->m_luminanceQpBias );
+  IStreamToInt8                     toQmMin                       ( &c->m_qmMin );
+  IStreamToInt8                     toQmMax                       ( &c->m_qmMax );
+  IStreamToInt8                     toChromaQmMin                 ( &c->m_chromaQmMin );
+  IStreamToInt8                     toChromaQmMax                 ( &c->m_chromaQmMax );
+  IStreamToInt8                     toTfStrength                  ( &c->m_tfStrength );
 
   po::Options opts;
   if( m_easyMode )
@@ -722,11 +725,8 @@ int parse( int argc, char* argv[], vvenc_config* c, std::ostream& rcOstr )
     opts.setSubSection("Encoder Options");
     opts.addOptions()
     ("preset",                                          toPreset,                                            "preset for detailed parameter configuration (faster, fast, medium, slow, slower, medium_lowDecEnergy, smart-slower)")
-    ("tune",                                            toTune,                                              "settings for a purpose, kept over --preset in any order; options after --tune override them (none; grain (experimental): keeps\n"
-                                                                                                             "film grain and fine texture: QPA, MCTF and the ALF filters off, CCALF only (CCALFOnly 1), SAO on, luma\n"
-                                                                                                             "deblocking offsets -3, chroma QP offsets -3 (Cb, Cr, joint), FlatInterQP 1, IntraQPOffset -1, BIM 1 with\n"
-                                                                                                             "CuTreeStrength 0 and CuTreePicStrength 2 (picture QPs only; off without random access), PsyRD 1,\n"
-                                                                                                             "PsyRDOQ 1, LevelLambda 0.5, VeryLowQPSpeedUp 2, MTSImplicit 2; constant QP or a target bitrate)")
+    ("tune",                                            toTune,                                              "psychovisual tune (none; grain: keep film grain, SVT-AV1-HDR's --tune 6; film: keep the look of film, SVT-AV1-Essential's\n"
+                                                                                                             "--distortion-bias-preset 2); sets the options of 'Psychovisual tune' and the tools they need, options after it override them")
     ("bitrate,b",                                       toBitrate,                                           "bitrate for rate control (0: constant-QP encoding without rate control; otherwise\n"
                                                                                                              "bits/second; use e.g. 1.5M, 1.5Mbps, 1500k, 1500kbps, 1500000bps, 1500000)")
     ("maxrate,m",                                       toMaxRate,                                           "approximate maximum instantaneous bitrate for constrained VBR in rate control (0:\n"
@@ -751,11 +751,10 @@ int parse( int argc, char* argv[], vvenc_config* c, std::ostream& rcOstr )
     ("Threads,t",                                       c->m_numThreads,                                     "number of threads (multithreading; -1: resolution < 720p: 4, < 5K 2880p: 8, >= 5K 2880p: 12 threads)")
     ("MTProfile",                                       toMtProfile,                                         "set automatic multi-threading setting (-1: auto, 0: off, 1,2,3: on, enables tiles, IFP and WPP automatically depending on the number of threads)")
     ("preset",                                          toPreset,                                            "select preset for specific encoding setting (faster, fast, medium, slow, slower, medium_lowDecEnergy, smart-slower)")
-    ("Tune",                                            toTune,                                              "settings for a purpose, kept over --preset in any order; options after --tune override them (none; grain (experimental): keeps\n"
-                                                                                                             "film grain and fine texture: QPA, MCTF and the ALF filters off, CCALF only (CCALFOnly 1), SAO on, luma\n"
-                                                                                                             "deblocking offsets -3, chroma QP offsets -3 (Cb, Cr, joint), FlatInterQP 1, IntraQPOffset -1, BIM 1 with\n"
-                                                                                                             "CuTreeStrength 0 and CuTreePicStrength 2 (picture QPs only; off without random access), PsyRD 1,\n"
-                                                                                                             "PsyRDOQ 1, LevelLambda 0.5, VeryLowQPSpeedUp 2, MTSImplicit 2; constant QP or a target bitrate)")
+    ("Tune",                                            toTune,                                              "psychovisual tune (none; grain: keep film grain, SVT-AV1-HDR's --tune 6; film: keep the look of film, SVT-AV1-Essential's\n"
+                                                                                                             "--distortion-bias-preset 2); sets the options of 'Psychovisual tune' and the tools they need (PerceptQPA 0, BIM 1,\n"
+                                                                                                             "CuTreePicStrength 0, DepQuant 0, RDOQ 1, SelectiveRDOQ 0, SignHideFlag 0; grain: MCTF 0, SAO 0, ALF 0, CCALF 0;\n"
+                                                                                                             "film: MCTF on, MCTFLevelTilt 0, SAO 1), options after it override them")
     ("Tiles",                                           toNumTiles,                                          "Set number of tile columns and rows")
     ;
 
@@ -781,7 +780,7 @@ int parse( int argc, char* argv[], vvenc_config* c, std::ostream& rcOstr )
     ("PerceptQPA,-qpa",                                 c->m_usePerceptQPA,                                  "Enable perceptually motivated QP adaptation, XPSNR based (0:off, 1:on)", true)
     ("MaxDeltaQP",                                      toMaxDeltaQP,                                        "QPA: set lambda - limit delta QP (-2: set depending on base QP, -1: max QP, 0 .. max QP)")
     ("STA",                                             toSliceTypeAdapt,                                    "Enable slice type adaptation at GOPSize>8 (-1: auto, 0: off, 1: adapt slice type, 2: adapt NAL unit type)")
-    ("AdaptiveIntra",                                   toAdaptiveIntra,                                     "Adaptive intra refresh, random access with GOPSize>8 (0: off, 1: I pictures at detected scene cuts where they pay, each starting a new intra period, in place of the slice type adaptation's (STA auto: 0), 2: keep the slice type adaptation's I pictures only where they pay)")
+    ("AdaptiveIntra",                                   toAdaptiveIntra,                                     "Adaptive intra refresh, random access with GOPSize>8 (0: off, 1: I pictures at scene cuts where they pay; STA auto is then 0; I pictures up to IntraPeriod+GOPSize-1 apart, GOPSize+1 pictures more delay, 2: the STA's I pictures only where they pay)")
     ("MinIntraDistance",                                c->m_minIntraDist,                                   "With STA: set a minimum coded frame distance to the previous intra frame (-1: GOPSize)" )
     ;
 
@@ -1161,7 +1160,6 @@ int parse( int argc, char* argv[], vvenc_config* c, std::ostream& rcOstr )
     ("ALF",                                             c->m_alf,                                            "Adaptive Loop Filter" )
     ("ALFSpeed",                                        c->m_alfSpeed,                                       "ALF speed (skip filtering of non-referenced frames) [0-1]" )
     ("CCALF",                                           c->m_ccalf,                                          "Cross-component Adaptive Loop Filter" )
-    ("CCALFOnly",                                       toCCALFOnly,                                         "(experimental) luma and chroma ALF filters off, only CCALF filters the chroma (0: off, 1: on; needs ALF and CCALF on)" )
     ("UseNonLinearAlfLuma",                             c->m_useNonLinearAlfLuma,                            "Non-linear adaptive loop filters for Luma Channel")
     ("UseNonLinearAlfChroma",                           c->m_useNonLinearAlfChroma,                          "Non-linear adaptive loop filters for Chroma Channels")
     ("MaxNumAlfAlternativesChroma",                     c->m_maxNumAlfAlternativesChroma,                    std::string("Maximum number of alternative Chroma filters (1-") + std::to_string(VVENC_MAX_NUM_ALF_ALTERNATIVES_CHROMA) + std::string (", inclusive)") )
@@ -1184,16 +1182,8 @@ int parse( int argc, char* argv[], vvenc_config* c, std::ostream& rcOstr )
     ("BIM",                                             toBIM,                                               "Block importance mapping: lower the QP of blocks that later pictures predict from (0: off, 1: CU-tree, TPL model with CuTreeLookAheadGOPs of look-ahead, 2: from MCTF's motion error)")
     ("CuTreeLookAheadGOPs",                             toCuTreeLookAheadGOPs,                               "CU-tree (BIM 1): GOPs the analysis looks ahead, never more than the intra period (at least 1 GOP): 1 to 4 (-1: automatic, 1). Each extra GOP costs one GOP of pictures in memory and of delay, none once the window reaches the intra period")
     ("CuTreeStrength",                                  toCuTreeStrength,                                    "CU-tree (BIM 1): scale of its QP offsets [0...8.0)")
-    ("PsyRD",                                           toPsyRD,                                             "(experimental) psy-rd: keeps film grain and fine texture. The encoder's decisions weigh the fine luma texture energy a block\n"
-                                                                                                             "loses or adds against the source (0: off; 1.0: the strength --tune grain sets; up to 3.98). With it, angular\n"
-                                                                                                             "intra modes away from source edges get half the credit, and SAO's luma decision weighs the energy its offsets change")
-    ("PsyRDOQ",                                         toPsyRDOQ,                                           "(experimental) psy-rdoq: keeps film grain in I pictures. Luma quantization keeps small levels that carry the source's texture\n"
-                                                                                                             "(0: off; 1.0: the strength --tune grain sets; up to 3.98; no effect where DepQuant is off and on transform-skip blocks)")
-    ("FlatInterQP",                                     toFlatInterQP,                                       "(experimental) all inter pictures at one QP 5 above the base QP instead of the GOP's QP offsets, the I picture at that QP plus IntraQPOffset; with CuTreePicStrength these flat levels are lowered for the pictures later pictures depend on most; with rate control the inter pictures' QPs stay level while the rate control sets them (0: off, 1: on; needs QPA off)")
-    ("LevelLambda",                                     toLevelLambda,                                       "(experimental) scale of the lambda in dependent quantization's luma level decisions (0...3.98], default 1.0; below 1.0 small\n"
-                                                                                                             "coefficients survive more often; no effect where DepQuant is off and on transform-skip blocks)")
     ("CuTreeBlockSize",                                 toCuTreeBlockSize,                                   "CU-tree (BIM 1): side of its analysis blocks in luma samples (16, 32, or -1: automatic, 32 from 720 lines on, else 16)")
-    ("CuTreePicStrength",                               toCuTreePicStrength,                                 "CU-tree (BIM 1), random access: picture QPs from how much later pictures depend on each picture, in place of the temporal layers' fixed QP offsets; scale of these offsets [0...8.0) (0: off). At constant QP it codes at QP + round( 3 + 2 * strength ) to offset the lower QPs of the referenced pictures (calibrated at strength 2, GOP 32). With FlatInterQP: lowers the flat QPs by strength * ( log2( 1 + dependency ) - 4 ), only where that is positive")
+    ("CuTreePicStrength",                               toCuTreePicStrength,                                 "CU-tree (BIM 1), random access: picture QPs from how much later pictures depend on each picture, in place of the temporal layers' fixed QP offsets; scale of these offsets [0...8.0) (0: off). At constant QP it codes at QP + round( 3 + 2 * strength ) to offset the lower QPs of the referenced pictures (calibrated at strength 2, GOP 32)")
 
     ("FastLocalDualTreeMode",                           c->m_fastLocalDualTreeMode,                          "Fast intra pass coding for local dual-tree in intra coding region (0:off, 1:use threshold, 2:one intra mode only)")
     ("QtbttExtraFast",                                  c->m_qtbttSpeedUp,                                   "Non-VTM compatible QTBTT speed-ups" )
@@ -1276,6 +1266,34 @@ int parse( int argc, char* argv[], vvenc_config* c, std::ostream& rcOstr )
     ("FgaMaxTempDepth",               toFgaMaxTempDepth,         "Experimental: Film grain analysis of the pictures up to this temporal layer (0: key pictures only, the first coded picture of every GOP; a depth above the GOP's highest layer means all pictures; low delay: the layer of the picture's position in the GOP). Each added picture costs a filtered copy and an analysis, plus an MCTF motion search where MCTF does not filter it")
     ("fga",                           toFga,                     "Experimental: Film grain analysis generating the FGC SEI message (0: off, 1: the analysis of VTM, 2: (1) + grain measured from the temporal residual, calibrated scaling factors, 3: (2) + auto-regressive grain model)")
     ("fgastrength",                   toFgaStrength,             "Experimental: Film grain strength as a factor of the analysed strength [0...4.0), 1.0 keeps it, 0 disables the grain")
+    ;
+  }
+
+  {
+    // the names, ranges and meanings of SVT-AV1-HDR's options; the full app's cfg names are its CamelCase names
+    const bool easy = m_easyMode;
+    opts.setSubSection("Psychovisual tune");
+    opts.addOptions()
+    (easy ? "ac-bias"                    : "AcBias,ac-bias",                                         toAcBias,                  "AC bias: the loss of the source's AC energy (Hadamard) added to the distortion of every full-RD decision [0...8.0]\n"
+                                                                                                                                "(0: off); internal bit depth 10 only")
+    (easy ? "tx-bias"                    : "TxBias,tx-bias",                                         toTxBias,                  "TX bias: distortion factors against intra 64x64 transforms and the smoothing interpolation filter (0: off, 1: all of\n"
+                                                                                                                                "SVT-AV1's factors, also against intra in deep temporal layers, small intra blocks and bi-prediction, 2: transform size\n"
+                                                                                                                                "and interpolation filter, 3: interpolation filter only)")
+    (easy ? "sharp-tx"                   : "SharpTX,sharp-tx",                                       toSharpTx,                 "sharp TX: luma levels decided by distortion alone, without RDOQ's rate term (0: off, 1: on); not with DepQuant")
+    (easy ? "variance-boost-strength"    : "VarianceBoostStrength,variance-boost-strength",          toVarianceBoostStrength,   "variance boost: a lower QP for 64x64 blocks with low 8x8 variances (0: off, 1...4); without a tune it needs BIM 0")
+    (easy ? "variance-octile"            : "VarianceOctile,variance-octile",                         toVarianceOctile,          "variance boost: the octile of a block's 8x8 variances that decides its boost (1...8)")
+    (easy ? "variance-boost-curve"       : "VarianceBoostCurve,variance-boost-curve",                toVarianceBoostCurve,      "variance boost: its curve (-1: auto, 3 for PQ video, else 0; 0: SVT-AV1's default curve, 3: its curve for PQ video)")
+    (easy ? "qp-scale-compress-strength" : "QpScaleCompressStrength,qp-scale-compress-strength",     toQpScaleCompressStrength, "with a tune: compression of the QP differences of the tune's picture QPs [0...8.0] (0: off)")
+    (easy ? "noise-norm-strength"        : "NoiseNormStrength,noise-norm-strength",                  toNoiseNormStrength,       "noise normalization: luma levels raised where that brings them nearer their coefficient (0: off, 1...4); not with DepQuant")
+    (easy ? "sharpness"                  : "Sharpness,sharpness",                                    toSharpness,               "sharpness: a larger rounding offset of the plain quantizer in blocks coded below the QP of the pictures nothing\n"
+                                                                                                                                "depends on (0: off, 1...7)")
+    (easy ? "luminance-qp-bias"          : "LuminanceQpBias,luminance-qp-bias",                      toLuminanceQpBias,         "luminance QP bias: a lower QP for dark pictures above temporal layer 0 (0: off, 1...100)")
+    (easy ? "qm-min"                     : "MinQmLevel,qm-min",                                      toQmMin,                   "quantization matrices: the lowest (steepest) of AV1's matrix levels for luma (0...15; 15: flat); the matrices are on\n"
+                                                                                                                                "when qm-min or chroma-qm-min is below 15")
+    (easy ? "qm-max"                     : "MaxQmLevel,qm-max",                                      toQmMax,                   "quantization matrices: the highest matrix level for luma (qm-min...15)")
+    (easy ? "chroma-qm-min"              : "MinChromaQmLevel,chroma-qm-min",                         toChromaQmMin,             "quantization matrices: the lowest matrix level for chroma (0...15; 15: flat)")
+    (easy ? "chroma-qm-max"              : "MaxChromaQmLevel,chroma-qm-max",                         toChromaQmMax,             "quantization matrices: the highest matrix level for chroma (chroma-qm-min...15)")
+    (easy ? "tf-strength"                : "TFStrength,tf-strength",                                 toTfStrength,              "MCTF's filter strength from SVT-AV1's temporal-filter decay at this strength (0...4; -1: MCTF's own strengths)")
     ;
   }
 
@@ -1475,15 +1493,21 @@ int parse( int argc, char* argv[], vvenc_config* c, std::ostream& rcOstr )
       }
     }
 
-    // The grain tune's picture QPs from the CU tree need pictures that later pictures depend on: without random access (all
-    // intra, or no picture reordering) the tune codes at its flat QPs alone instead of failing the configuration check. Only
-    // the tune's own values are dropped: other BIM or CU-tree strengths, and --additional settings (applied later), still
-    // reach the check.
-    if( m_tune == TUNE_GRAIN && ( c->m_IntraPeriod == 1 || ! c->m_picReordering ) && c->m_blockImportanceMapping == 1
-        && c->m_cuTreeStrength == 0 && c->m_cuTreePicStrength == GRAIN_TUNE_CUTREE_PIC_STRENGTH )
+    // A frame rate whose frame duration is not a whole number of ticks of the default 27 MHz clock (e.g. 19001/317 from a
+    // variable-rate source) is refused by the encoder. Use the largest tick rate below the default that fits the frame rate
+    // instead: timestamps stay exact and nothing else changes.
+    if( c->m_TicksPerSecond == VVENC_TICKS_PER_SEC_DEF && c->m_FrameRate > 0 && c->m_FrameScale > 0
+        && ( (int64_t)VVENC_TICKS_PER_SEC_DEF * c->m_FrameScale ) % c->m_FrameRate != 0 )
     {
-      c->m_blockImportanceMapping = 0;
-      c->m_cuTreePicStrength      = 0;
+      int a = c->m_FrameRate, b = c->m_FrameScale;
+      while( b ) { const int r = a % b; a = b; b = r; }   // a = gcd( FrameRate, FrameScale )
+      const int ticksStep = c->m_FrameRate / a;            // every multiple of it gives a whole number of ticks per frame
+      if( ticksStep <= VVENC_TICKS_PER_SEC_DEF )
+      {
+        c->m_TicksPerSecond = VVENC_TICKS_PER_SEC_DEF / ticksStep * ticksStep;
+        err.warn( "TicksPerSecond" ) << "frame rate " << c->m_FrameRate << "/" << c->m_FrameScale << " does not fit the default "
+                                     << VVENC_TICKS_PER_SEC_DEF << ", using " << c->m_TicksPerSecond << "\n";
+      }
     }
 
     if( sdrMode != VVENC_HDR_OFF || hdrMode != VVENC_HDR_OFF )
@@ -1929,7 +1953,35 @@ void setPresets( VVEncAppCfg* appcfg, vvenc_config* cfg,  int preset )
   {
     callback( cfg, (vvencPresetMode)preset );
   }
-  setTune( appcfg, cfg, appcfg->m_tune );   // a preset resets the tune's tools: --tune keeps them whatever the order
+}
+
+void setTune( VVEncAppCfg*, vvenc_config* cfg, int tune )
+{
+  vvenc_init_tune( cfg, (vvencTuneMode)tune );
+}
+
+// vvenc_init_preset, then the tools of the tune in cfg->m_tune again that the presets set (DepQuant, RDOQ,
+// SelectiveRDOQ, SignHideFlag, BIM, MCTF, SAO, ALF, CCALF): --tune and --preset give the same tools in either order.
+// The tune's options and the other fields it sets (PerceptQPA, CuTreePicStrength, MCTFLevelTilt) no preset changes.
+inline int initPresetKeepingTune( vvenc_config* cfg, vvencPresetMode preset )
+{
+  const int ret = vvenc_init_preset( cfg, preset );
+  if( ret != 0 || cfg->m_tune == VVENC_TUNE_NONE )
+  {
+    return ret;
+  }
+  vvenc_config tuned = *cfg;
+  vvenc_init_tune( &tuned, (vvencTuneMode)cfg->m_tune );
+  cfg->m_DepQuantEnabled        = tuned.m_DepQuantEnabled;
+  cfg->m_RDOQ                   = tuned.m_RDOQ;
+  cfg->m_useSelectiveRDOQ       = tuned.m_useSelectiveRDOQ;
+  cfg->m_SignDataHidingEnabled  = tuned.m_SignDataHidingEnabled;
+  cfg->m_blockImportanceMapping = tuned.m_blockImportanceMapping;
+  cfg->m_vvencMCTF.MCTF         = tuned.m_vvencMCTF.MCTF;
+  cfg->m_bUseSAO                = tuned.m_bUseSAO;
+  cfg->m_alf                    = tuned.m_alf;
+  cfg->m_ccalf                  = tuned.m_ccalf;
+  return 0;
 }
 
 void setInputBitDepthAndColorSpace( VVEncAppCfg* appcfg, vvenc_config* cfg, int dbcs )
@@ -1953,38 +2005,6 @@ static void setSAO( VVEncAppCfg*, vvenc_config *cfg, int saoVal )
 {
   cfg->m_bUseSAO = !!saoVal;
   cfg->m_saoScc  = saoVal == 2;
-}
-
-// the grain tune: the settings measured to keep the most film grain and fine texture at a given size (measured at constant QP)
-static void setTune( VVEncAppCfg* appcfg, vvenc_config *cfg, int tune )
-{
-  appcfg->m_tune = tune;
-  if( tune != TUNE_GRAIN )
-  {
-    return;
-  }
-  cfg->m_usePerceptQPA               = false;
-  cfg->m_vvencMCTF.MCTF              = 0;
-  cfg->m_blockImportanceMapping      = 1;       // the CU tree for picture QPs only (no block offsets): it lowers the flat
-  cfg->m_cuTreeStrength              = 0;       // QPs of pictures much of the sequence depends on (static or clean
-  cfg->m_cuTreePicStrength           = GRAIN_TUNE_CUTREE_PIC_STRENGTH;   // content); film grain keeps the flat QPs
-  cfg->m_alf                         = true;    // ALF stays on in the SPS only for CCALF: the ALF filters are off
-  cfg->m_ccalf                       = true;
-  cfg->m_ccalfOnly                   = 1;
-  setSAO( nullptr, cfg, 1 );                    // SAO smooths the brush strokes; with psy-rd its luma decision keeps the texture
-  cfg->m_loopFilterBetaOffsetDiv2[0] = -3;      // luma deblocking: -6 left visible blocks at block edges
-  cfg->m_loopFilterTcOffsetDiv2[0]   = -3;
-  cfg->m_chromaCbQpOffset            = -3;      // finer chroma: the luma-first bit split left coarse colour patches
-  cfg->m_chromaCrQpOffset            = -3;
-  cfg->m_chromaCbCrQpOffset          = -3;
-  cfg->m_flatInterQP                 = 1;
-  cfg->m_intraQPOffset               = -1;      // the I picture 1 QP finer than the inter pictures: with psy-rdoq keeping its
-                                                // grain it pulses less, and it shows fewer shifting blocks than at +1
-  cfg->m_psyRdStrengthVal            = VVENC_SET_PSYRD_STRENGTH( 1.0 );
-  cfg->m_psyRdoqStrengthVal          = VVENC_SET_PSYRDOQ_STRENGTH( 1.0 );
-  cfg->m_levelLambdaVal              = VVENC_SET_LEVEL_LAMBDA( 0.5 );
-  cfg->m_veryLowQPSpeedUp            = 2;       // below QP 16: tools that save no bytes there off
-  cfg->m_MTSImplicit                 = 2;       // below QP 16: implicit MTS off (sources coded with DCT2 stay sparse in it)
 }
 
 static void setColourRange( VVEncAppCfg*, vvenc_config *cfg, int colourRange )

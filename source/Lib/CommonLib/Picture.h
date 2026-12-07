@@ -51,10 +51,12 @@ POSSIBILITY OF SUCH DAMAGE.
 #include "Slice.h"
 #include "CodingStructure.h"
 #include "BitStream.h"
+#include "PsyTune.h"
 
 #include <deque>
 #include <chrono>
 #include <atomic>
+#include <memory>
 
 //! \ingroup CommonLib
 //! \{
@@ -135,76 +137,45 @@ struct PicApsGlobal{
   PicApsGlobal( int _p, unsigned _t ) : poc(_p), tid(_t), apsMap( MAX_NUM_APS * MAX_NUM_APS_TYPE ) {}
 };
 
-// Film grain analysis: what the coding took from a picture component's flat 64x64 original tiles with one 8-bit tile
-// mean: the power of original minus reconstruction per band of periods and direction (FGAnalyzer::LostGrainPower),
-// summed over the tiles (FGAnalyzer::lostGrainSpectra), and beside it the grain such tiles hold: what changes from
-// the picture before to this one (temporal), summed over those of the tiles whose content stands still. The film grain
-// SEI is fitted to the grain the coding lost, at most the grain the tiles hold (FGAnalyzer::tileGrain,
-// FGAnalyzer::lostGrainPower, EncGOP::xScaleToLostGrain).
+// Film grain analysis: the 16x16 DCT power of a picture component's flat original blocks with one 8-bit block mean, and of
+// the same blocks of the reconstruction, summed over the picture (FGAnalyzer::lostGrainSpectra). The film grain SEI is
+// scaled down to the grain power the coding lost (EncGOP::xScaleToLostGrain).
 struct LostGrainSpectrum
 {
-  static constexpr int BANDS      = 5;
-  static constexpr int DIRECTIONS = 2;
-  int    mean8 = 0;
-  int    tiles = 0;
-  double lost       [ BANDS ][ DIRECTIONS ] = {};   // the power of original minus reconstruction
-  double lostSquared[ BANDS ][ DIRECTIONS ] = {};   // the squares of the single tiles' powers: how far the tiles differ
-  // half the power of original minus the original of the picture before, of the temporalTiles tiles among them that
-  // show their grain in it: there is a picture before, and nothing but the grain changed from it
-  int    temporalTiles = 0;
-  double temporal[ BANDS ][ DIRECTIONS ] = {};
-
-  // Adds the tiles and powers of other (the sums of an intensity interval, of several pictures).
-  void add( const LostGrainSpectrum& other )
-  {
-    tiles         += other.tiles;
-    temporalTiles += other.temporalTiles;
-    for( int b = 0; b < BANDS; b++ )
-    {
-      for( int d = 0; d < DIRECTIONS; d++ )
-      {
-        lost       [ b ][ d ] += other.lost       [ b ][ d ];
-        lostSquared[ b ][ d ] += other.lostSquared[ b ][ d ];
-        temporal   [ b ][ d ] += other.temporal   [ b ][ d ];
-      }
-    }
-  }
+  int    mean8  = 0;
+  int    blocks = 0;
+  double orig[ 256 ] = {};
+  double reco[ 256 ] = {};
 };
+
+struct QmTables;
 
 struct Picture : public UnitArea
 {
-  // psy-rd: the source's luma texture energies of the 8x8 [0] and 4x4 [1] blocks at every 4-sample grid position
-  // (psyGridW per row), built by RdCost::buildPsyOrgEnergies before the picture's CTUs are coded; empty when psy is off
-  std::vector<int32_t> psyOrgEnergy[2];
-  // psy-rd: the source's group sums (RdCost.h: PSY_NUM_GROUPS per position) of the 8x8 block at every 4-sample grid position
-  std::vector<int32_t> psyOrgGroups;
-  // the same of the 4x4 block (PSY_NUM_GROUPS_4x4 per position)
-  std::vector<int32_t> psyOrgGroups4x4;
-  int                  psyGridW = 0;
-  // psy-rd: the convexity of the lost-grain term for this picture (RdCost.h: PSY_DEFICIT_CONVEXITY x its grain share)
-  double               psyDeficitConvexity = 0.0;
-  // psy-rd: how much of the lost-grain term this picture gets, 0 (no grain) to 1 (RdCost::buildPsyOrgEnergies); it
-  // also sets the picture's psy-rd and psy-rdoq strength (EncSlice::getPsyRdStrength, getPsyRdoqStrength)
-  double               psyGrainShare = 0.0;
-  // psy-rd: the source's grain level, the median of its 8x8 band energies (RdCost::buildPsyOrgEnergies; 0: no block
-  // with energy), and the factor on the picture's psy-rd and psy-rdoq strengths at medium and low rates
-  // (RdCost.h: PSY_RATE_QP_FULL; 1: whole strength)
-  double               psyGrainLevel = 0.0;
-  double               psyRateStrength = 1.0;
-  // psy-rd: the QP offset (0 or negative) the picture is coded with where the rate ramp lowers the strength
-  // (RdCost.h: PSY_RATE_QP_GAIN); the psy strengths read the picture's QP without it
-  double               psyRateQpOffset = 0.0;
-  // psy-rd: the share of the source's band energy this picture's final reconstruction lost (-1: not measured yet), and
-  // the loss the lost-grain term treats as usual while this picture is coded (from its nearest reference picture)
-  double               psyLostShare = -1.0;
-  double               psyUsualLoss = 0.0;
-  // psy-rd: the share of the source's fine-band blocks that did not change against the neighbouring source picture
-  // (PreProcess::xGetPsyStableShare): animation, graphics and repeated pictures are stable, camera grain is not
-  float                psyStableShare = 0.f;
-  // psy-rd: 1 at a 4-sample grid position (psyGridW per row) whose 16x16 tile lies within 16 samples of a source edge
-  // (RdCost::buildPsyEdgeGate); empty when psy is off
-  std::vector<uint8_t> psyEdgeGate;
-
+  // tune grain / film AC bias: the source's AC energies of the 8x8 [.][0] and 4x4 [.][1] tiles at every 4-sample grid
+  // position of each component (acGridW[comp] per row), of the source the CU search reads (the filtered one where MCTF
+  // made it); built by RdCost::buildOrgAcEnergies before the picture's CTUs are coded, empty when the AC bias is off
+  std::vector<int32_t> orgAcEnergy[MAX_NUM_COMP][2];
+  int                  acGridW[MAX_NUM_COMP] = {};
+  // The tunes' rules (PsyTune.h), set before the picture's CTUs are coded (EncSlice::xInitPsyTunePicture): the QP of
+  // each 64x64 block against the slice QP, from the variance boost and TPL, blockQpUnitsPerRow per row (empty when both
+  // are off); the levels of the quantization matrices the picture's scaling lists are made from, and the quantizer
+  // tables of those lists (QmTableStore), held until the picture's access unit is written
+  std::vector<int8_t>  blockQpOffsets64;
+  int                  blockQpUnitsPerRow = 0;
+  QmLevels             qmLevels;
+  std::shared_ptr<const QmTables> qmTables;
+  // Film's rules (EncSlice::initPic): the mean 8-bit luma of the source (-1: not measured; --luminance-qp-bias),
+  // Essential's noisy-picture gate (film's noise gate), and on noisy pictures the cost factors in percent of
+  // single-reference candidates and of the half-sample smoothing filter (film's single-reference and
+  // smoothing-filter factors); 100: no factor
+  int                  avgLuma8           = -1;
+  bool                 isNoisy            = false;
+  int                  uniPredBias        = 100;
+  int                  smoothFilterBias   = 100;
+  // Two-pass rate control with the tune's TPL: the picture's level, the reference QP of --sharpness in place of the
+  // sequence's (Quant::xSharpnessRounding512); -1 elsewhere
+  int                  sharpRefQp         = -1;
   uint32_t margin;
   Picture();
 
@@ -227,7 +198,7 @@ struct Picture : public UnitArea
 
   int  getPOC()                                                     const { return poc; }
 
-  const PelStorage& getOrigBuffer()                                       { return *m_sharedBufs[       PIC_ORIGINAL]; }
+  const PelStorage& getOrigBuffer()                                 const { return *m_sharedBufs[       PIC_ORIGINAL]; }
          PelUnitBuf getOrigBuf()                                          { return getSharedBuf(        PIC_ORIGINAL); }
   const CPelUnitBuf getOrigBuf()                                    const { return getSharedBuf(        PIC_ORIGINAL); }
   const CPelBuf     getOrigBuf(const ComponentID compID)            const { return getSharedBuf(compID, PIC_ORIGINAL); }
@@ -338,7 +309,6 @@ public:
   double                        picInitialLambda;
   double                        picQPFraction; // fractional part of the picture QP with a fractional --qp, applied by QPA
   int                           cuTreePicQpOffset; // QP that CuTreePicStrength added to the picture (picture offset, intra cap, noise floor), 0 without it
-  double                        lambdaQP;      // the QP the slice lambda belongs to (fractional with a fractional --qp, QPA off)
   int16_t                       picMemorySTA;
   PicVisAct                     picVA;
   std::vector<LostGrainSpectrum> lostGrainSpectra[ MAX_NUM_COMP ];   // ascending mean8; from the picture's end to its SEI

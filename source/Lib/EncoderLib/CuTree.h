@@ -98,10 +98,18 @@ void tplPredBlockCore( const Pel* src, ptrdiff_t srcStride, int fx, int fy, Pel*
 // TplPredBlockFn predicts it: the fractional motion search's cost without storing the prediction.
 typedef int ( *TplPredErrorFn )( const Pel* src, ptrdiff_t srcStride, int fx, int fy, const Pel* org, ptrdiff_t orgStride );
 
-// One row of 2x2 averages, ( a + b + c + d + 2 ) >> 2.
-typedef void ( *TplDownsampleRowFn )( const Pel* src, ptrdiff_t srcStride, Pel* dst, int dstWidth );
 
-void tplDownsampleRowCore( const Pel* src, ptrdiff_t srcStride, Pel* dst, int dstWidth );
+// For each of numUnits units of BPU x BPU analysis blocks side by side, from the first block of the block arrays (rows
+// stride blocks apart): the sums over its blocks of the propagated distortion propDist, the propagated rate propRate
+// and the coding distortion distRec, each added in raster order. Additions only: a multiply-add may be fused into one
+// rounding by some compilers and not by others, so the caller applies lambda to the sums. Indexed by TplBlkSize: BPU 4
+// for 8x8 blocks, 2 for 16x16.
+typedef void ( *TplUnitSumsFn )( const double* propDist, const double* propRate, const float* distRec, ptrdiff_t stride,
+                                 int numUnits, double* propDistSum, double* propRateSum, double* distSum );
+
+template<int BPU>
+void tplUnitSumsCore( const double* propDist, const double* propRate, const float* distRec, ptrdiff_t stride,
+                      int numUnits, double* propDistSum, double* propRateSum, double* distSum );
 
 // ====================================================================================================================
 // CU-tree adaptive quantization
@@ -150,7 +158,6 @@ public:
     int          lastPoc;       // the highest POC received
     bool         flush;         // no more pictures will arrive
   };
-  static bool     isCodedAsIdr( bool isIrap, int poc, bool cra, bool poc0idr, bool& idrAbove0 );
   static RefState refState    ( int refPoc, int refCodingNum, const RefContext& ctx );
   static bool     selectRefs  ( const GOPEntry& gopEntry, const RefContext& ctx,
                                 const std::function<int( int )>& codingNumOf, int refPoc[2] );
@@ -158,7 +165,7 @@ public:
   TplCodeBlockFn     m_codeBlock[NUM_TPL_BLK_SIZES];   // kernels per block size, SIMD where available
   TplPredBlockFn     m_predBlock[NUM_TPL_BLK_SIZES];
   TplPredErrorFn     m_predError[NUM_TPL_BLK_SIZES];   // AVX2 and Neon only; elsewhere the search predicts, then measures
-  TplDownsampleRowFn m_downsampleRow;
+  TplUnitSumsFn      m_unitSums[NUM_TPL_BLK_SIZES];    // per-unit sums of the tune grain and film block QPs
 
 #if defined( TARGET_SIMD_X86 ) && ENABLE_SIMD_OPT
   void initCuTree_X86();
@@ -181,7 +188,7 @@ private:
   const VVEncCfg*                       m_encCfg;
   const RateCtrl*                       m_rateCtrl;      // gives the analysis QP with look-ahead rate control (CuTreePicStrength)
   NoMallocThreadPool*                   m_threadPool;
-  MCTF                                  m_motionSearch;  // provides the integer motion search of the coarsest level
+  MotionSearch                          m_motionSearch;  // provides the integer motion search of the coarsest level
   RdCost                                m_rdCost;        // provides the SIMD Hadamard SATD
   FpDistFunc                            m_hadFunc;
   int                                   m_lookAheadPics;
@@ -215,6 +222,7 @@ private:
   void   xDistribute         ( Frame& ref, int bx, int by, const MotionVector& mv, double dist, double rate ) const;
   void   xSetPicQpOffsets    ( const std::vector<Picture*>& codingOrder, int batchEndPoc );
   void   xSetQpOffsets       ( const Frame& frame, Picture* pic ) const;
+  void   xSetTplQps       ( const Frame& frame, Picture* pic ) const;
 };
 
 } // namespace vvenc

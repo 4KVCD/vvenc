@@ -50,11 +50,11 @@ POSSIBILITY OF SUCH DAMAGE.
 #define DONT_UNDEF_SIZE_AWARE_PER_EL_OP 1
 
 #include "../CommonDefARM.h"
+#include "../mem_neon.h"
 #include "CommonLib/CommonDef.h"
 #include "CommonLib/Unit.h"
 #include "CommonLib/Buffer.h"
 #include "../Buffer_neon.h"
-#include "../mem_neon.h"
 #include "sum_neon.h"
 #include "transpose_neon.h"
 
@@ -445,141 +445,6 @@ void recoCore_neon( const Pel* src0, const Pel* src1, Pel* dest, int numSamples,
     sum = vmin_u16( vdup_n_u16( clpRng.max() ), sum );
 
     vst1_s16( dest, vreinterpret_s16_u16( sum ) );
-  }
-}
-
-// CIIP blend, as weightCiipCore. numIntra 1: the rounded average of res and src. Otherwise
-// res = ( unscale + 3 * scale + 2 ) >> 2, where numIntra picks the side weighted 3; that equals
-// vrhadd( vhadd( unscale, scale ), scale ): with unscale + scale = 2k + r (r = 0 or 1) both are
-// floor( ( k + scale + 1 + r / 2 ) / 2 ) = floor( ( k + scale + 1 ) / 2 ), exact for any Pel values.
-static void weightCiip_neon( Pel* res, const Pel* src, const int numSamples, int numIntra )
-{
-  CHECKD( ( numSamples & 15 ) != 0, "numSamples must be a multiple of 16" );
-  if( numIntra == 1 )
-  {
-    for( int n = 0; n < numSamples; n += 16 )
-    {
-      const int16x8_t r0 = vld1q_s16( res + n );
-      const int16x8_t r1 = vld1q_s16( res + n + 8 );
-      const int16x8_t s0 = vld1q_s16( src + n );
-      const int16x8_t s1 = vld1q_s16( src + n + 8 );
-      vst1q_s16( res + n,     vrhaddq_s16( r0, s0 ) );
-      vst1q_s16( res + n + 8, vrhaddq_s16( r1, s1 ) );
-    }
-  }
-  else
-  {
-    const Pel* scale   = numIntra ? src : res;
-    const Pel* unscale = numIntra ? res : src;
-    for( int n = 0; n < numSamples; n += 16 )
-    {
-      const int16x8_t s0 = vld1q_s16( scale + n );
-      const int16x8_t s1 = vld1q_s16( scale + n + 8 );
-      const int16x8_t u0 = vld1q_s16( unscale + n );
-      const int16x8_t u1 = vld1q_s16( unscale + n + 8 );
-      vst1q_s16( res + n,     vrhaddq_s16( vhaddq_s16( u0, s0 ), s0 ) );
-      vst1q_s16( res + n + 8, vrhaddq_s16( vhaddq_s16( u1, s1 ), s1 ) );
-    }
-  }
-}
-
-// GPM rounding, as roundGeoCore: dst = ClipPel( ( src + offset ) >> rshift ). The encoder's offset is the rounding half
-// plus IF_INTERNAL_OFFS, a multiple of 2^rshift, so this is a rounding shift of src (no int16 overflow) plus
-// offset >> rshift. The add saturates only where the clip cuts anyway; ClpRng::min() is 0, so vqshlu by 0 clips at 0.
-static void roundGeo_neon( const Pel* src, Pel* dst, const int numSamples, unsigned rshift, int offset,
-                           const ClpRng& clpRng )
-{
-  CHECKD( ( numSamples & 15 ) != 0, "numSamples must be a multiple of 16" );
-  CHECKD( ( offset & ( ( 1 << rshift ) - 1 ) ) != ( 1 << ( rshift - 1 ) ),
-          "offset must be the rounding half plus a multiple of 2^rshift" );
-  const int16x8_t  vshift  = vdupq_n_s16( -( int ) rshift );
-  const int16x8_t  voffset = vdupq_n_s16( offset >> rshift );
-  const uint16x8_t vmax    = vdupq_n_u16( clpRng.max() );
-  for( int n = 0; n < numSamples; n += 16 )
-  {
-    const int16x8_t a0 = vld1q_s16( src + n );
-    const int16x8_t a1 = vld1q_s16( src + n + 8 );
-    const int16x8_t r0 = vqaddq_s16( vrshlq_s16( a0, vshift ), voffset );
-    const int16x8_t r1 = vqaddq_s16( vrshlq_s16( a1, vshift ), voffset );
-    vst1q_s16( dst + n,     vreinterpretq_s16_u16( vminq_u16( vqshluq_n_s16( r0, 0 ), vmax ) ) );
-    vst1q_s16( dst + n + 8, vreinterpretq_s16_u16( vminq_u16( vqshluq_n_s16( r1, 0 ), vmax ) ) );
-  }
-}
-
-// Affine PROF dMv rounding, as roundAffineMv and Clip3: v = clip( ( v + 2^(nShift-1) - ( v >= 0 ) ) >> nShift ). Adding
-// the v > 0 mask (-1) before a rounding shift gives the same; at v == 0 both give 0.
-static void roundIntVector_neon( int* v, int size, unsigned int nShift, const int dmvLimit )
-{
-  CHECKD( ( size & 15 ) != 0, "size must be a multiple of 16" );
-  const int32x4_t vshift = vdupq_n_s32( -( int ) nShift );
-  const int32x4_t vmin   = vdupq_n_s32( -dmvLimit );
-  const int32x4_t vmax   = vdupq_n_s32( dmvLimit );
-  const int32x4_t vzero  = vdupq_n_s32( 0 );
-  for( int i = 0; i < size; i += 16 )
-  {
-    const int32x4_t a0 = vld1q_s32( v + i );
-    const int32x4_t a1 = vld1q_s32( v + i + 4 );
-    const int32x4_t a2 = vld1q_s32( v + i + 8 );
-    const int32x4_t a3 = vld1q_s32( v + i + 12 );
-    // the v > 0 masks are -1
-    const int32x4_t r0 = vrshlq_s32( vaddq_s32( a0, vreinterpretq_s32_u32( vcgtq_s32( a0, vzero ) ) ), vshift );
-    const int32x4_t r1 = vrshlq_s32( vaddq_s32( a1, vreinterpretq_s32_u32( vcgtq_s32( a1, vzero ) ) ), vshift );
-    const int32x4_t r2 = vrshlq_s32( vaddq_s32( a2, vreinterpretq_s32_u32( vcgtq_s32( a2, vzero ) ) ), vshift );
-    const int32x4_t r3 = vrshlq_s32( vaddq_s32( a3, vreinterpretq_s32_u32( vcgtq_s32( a3, vzero ) ) ), vshift );
-    vst1q_s32( v + i,      vminq_s32( vmaxq_s32( r0, vmin ), vmax ) );
-    vst1q_s32( v + i + 4,  vminq_s32( vmaxq_s32( r1, vmin ), vmax ) );
-    vst1q_s32( v + i + 8,  vminq_s32( vmaxq_s32( r2, vmin ), vmax ) );
-    vst1q_s32( v + i + 12, vminq_s32( vmaxq_s32( r3, vmin ), vmax ) );
-  }
-}
-
-// dst[0 .. n-1] = value. A run of 4 and more not covered by whole stores ends with one that overlaps the one before
-// (same value).
-static inline void fillRun_neon( Pel* dst, const int n, const Pel value )
-{
-  const int16x8_t v = vdupq_n_s16( value );
-  if( n >= 8 )
-  {
-    int x = 0;
-    for( ; x + 16 <= n; x += 16 )
-    {
-      vst1q_s16( dst + x,     v );
-      vst1q_s16( dst + x + 8, v );
-    }
-    if( x + 8 < n )
-    {
-      vst1q_s16( dst + x, v );
-    }
-    if( x < n )
-    {
-      vst1q_s16( dst + n - 8, v );
-    }
-  }
-  else if( n >= 4 )
-  {
-    vst1_s16( dst,         vget_low_s16( v ) );
-    vst1_s16( dst + n - 4, vget_low_s16( v ) );
-  }
-  else
-  {
-    for( int x = 0; x < n; x++ )
-    {
-      dst[x] = value;
-    }
-  }
-}
-
-// padHorizontalCore: each row's first and last sample repeated over the left and right margins
-static void padHorizontal_neon( Pel* src, const ptrdiff_t stride, const int width, const int height, const int marginLeft,
-                                const int marginRight )
-{
-  for( int y = 0; y < height; y++, src += stride )
-  {
-    // both edge samples read before the left fill (its stores may alias src[width - 1] for the compiler)
-    const Pel lftPel = src[0];
-    const Pel rgtPel = src[width - 1];
-    fillRun_neon( src - marginLeft, marginLeft, lftPel );
-    fillRun_neon( src + width, marginRight, rgtPel );
   }
 }
 
@@ -1009,6 +874,204 @@ template<int W>
 void addAvg_strided_neon( const Pel* src0, int src0Stride, const Pel* src1, int src1Stride, Pel* dest, int destStride,
                           int width, int height, unsigned rshift, int offset, const ClpRng& clpRng );
 
+// adds the squared differences of eight samples: the first four to accLo, the last four to accHi
+static inline void addSquaredDiffs8( int32x4_t& accLo, int32x4_t& accHi, const Pel* src0, const Pel* src1 )
+{
+  const int16x8_t a    = vld1q_s16( src0 );
+  const int16x8_t b    = vld1q_s16( src1 );
+  const int16x8_t diff = vsubq_s16( a, b );
+  accLo = vmlal_s16( accLo, vget_low_s16( diff ), vget_low_s16( diff ) );
+  accHi = vmlal_s16( accHi, vget_high_s16( diff ), vget_high_s16( diff ) );
+}
+
+// the four part sums of a row of parts of width 32 or 64 from a low and a high accumulator per part
+static inline uint32x4_t partSumsLoHi( const int32x4_t accLo0, const int32x4_t accHi0, const int32x4_t accLo1,
+                                       const int32x4_t accHi1, const int32x4_t accLo2, const int32x4_t accHi2,
+                                       const int32x4_t accLo3, const int32x4_t accHi3 )
+{
+  const int32x4_t acc0 = vaddq_s32( accLo0, accHi0 );
+  const int32x4_t acc1 = vaddq_s32( accLo1, accHi1 );
+  const int32x4_t acc2 = vaddq_s32( accLo2, accHi2 );
+  const int32x4_t acc3 = vaddq_s32( accLo3, accHi3 );
+  return horizontal_add_4d_u32x4( vreinterpretq_u32_s32( acc0 ), vreinterpretq_u32_s32( acc1 ),
+                                  vreinterpretq_u32_s32( acc2 ), vreinterpretq_u32_s32( acc3 ) );
+}
+
+// the part sums of a row of parts of width 8 or less from its column sums (columns 0-3 in accLo, 4-7 in accHi, the
+// lanes past the width 0): the parts of 2 columns are the pair sums, those of 4 two of them
+static inline uint32x4_t partSumsOfColumns( const int32x4_t accLo, const int32x4_t accHi, const int lengthX )
+{
+  int32x4_t pairs = pairwise_add_s32x4( accLo, accHi );
+  if( lengthX == 4 )
+  {
+    pairs = pairwise_add_s32x4( pairs, pairs );
+  }
+  return vreinterpretq_u32_s32( pairs );
+}
+
+// width 64: four parts of 16 columns (two vectors each)
+static void sumSquaredErrorParts64_neon( const Pel* src0, const ptrdiff_t stride0, const Pel* src1, const ptrdiff_t stride1,
+                                         const int lengthY, const int numY, uint32_t sums[][4] )
+{
+  for( int j = 0; j < numY; j++, src0 += lengthY * stride0, src1 += lengthY * stride1 )
+  {
+    const Pel* row0 = src0;
+    const Pel* row1 = src1;
+    int32x4_t accLo0 = vdupq_n_s32( 0 ), accHi0 = vdupq_n_s32( 0 );
+    int32x4_t accLo1 = vdupq_n_s32( 0 ), accHi1 = vdupq_n_s32( 0 );
+    int32x4_t accLo2 = vdupq_n_s32( 0 ), accHi2 = vdupq_n_s32( 0 );
+    int32x4_t accLo3 = vdupq_n_s32( 0 ), accHi3 = vdupq_n_s32( 0 );
+    for( int y = 0; y < lengthY; y++, row0 += stride0, row1 += stride1 )
+    {
+      addSquaredDiffs8( accLo0, accHi0, row0, row1 );
+      addSquaredDiffs8( accLo1, accHi1, row0 + 16, row1 + 16 );
+      addSquaredDiffs8( accLo2, accHi2, row0 + 32, row1 + 32 );
+      addSquaredDiffs8( accLo3, accHi3, row0 + 48, row1 + 48 );
+      addSquaredDiffs8( accLo0, accHi0, row0 + 8, row1 + 8 );
+      addSquaredDiffs8( accLo1, accHi1, row0 + 24, row1 + 24 );
+      addSquaredDiffs8( accLo2, accHi2, row0 + 40, row1 + 40 );
+      addSquaredDiffs8( accLo3, accHi3, row0 + 56, row1 + 56 );
+    }
+    vst1q_u32( sums[j], partSumsLoHi( accLo0, accHi0, accLo1, accHi1, accLo2, accHi2, accLo3, accHi3 ) );
+  }
+}
+
+// width 32: four parts of 8 columns (a vector each)
+static void sumSquaredErrorParts32_neon( const Pel* src0, const ptrdiff_t stride0, const Pel* src1, const ptrdiff_t stride1,
+                                         const int lengthY, const int numY, uint32_t sums[][4] )
+{
+  for( int j = 0; j < numY; j++, src0 += lengthY * stride0, src1 += lengthY * stride1 )
+  {
+    const Pel* row0 = src0;
+    const Pel* row1 = src1;
+    int32x4_t accLo0 = vdupq_n_s32( 0 ), accHi0 = vdupq_n_s32( 0 );
+    int32x4_t accLo1 = vdupq_n_s32( 0 ), accHi1 = vdupq_n_s32( 0 );
+    int32x4_t accLo2 = vdupq_n_s32( 0 ), accHi2 = vdupq_n_s32( 0 );
+    int32x4_t accLo3 = vdupq_n_s32( 0 ), accHi3 = vdupq_n_s32( 0 );
+    for( int y = 0; y < lengthY; y++, row0 += stride0, row1 += stride1 )
+    {
+      addSquaredDiffs8( accLo0, accHi0, row0, row1 );
+      addSquaredDiffs8( accLo1, accHi1, row0 + 8, row1 + 8 );
+      addSquaredDiffs8( accLo2, accHi2, row0 + 16, row1 + 16 );
+      addSquaredDiffs8( accLo3, accHi3, row0 + 24, row1 + 24 );
+    }
+    vst1q_u32( sums[j], partSumsLoHi( accLo0, accHi0, accLo1, accHi1, accLo2, accHi2, accLo3, accHi3 ) );
+  }
+}
+
+// width 16: four parts of 4 columns, the halves of each vector of 8, one accumulator per part
+static void sumSquaredErrorParts16_neon( const Pel* src0, const ptrdiff_t stride0, const Pel* src1, const ptrdiff_t stride1,
+                                         const int lengthY, const int numY, uint32_t sums[][4] )
+{
+  for( int j = 0; j < numY; j++, src0 += lengthY * stride0, src1 += lengthY * stride1 )
+  {
+    const Pel* row0 = src0;
+    const Pel* row1 = src1;
+    int32x4_t acc0 = vdupq_n_s32( 0 );
+    int32x4_t acc1 = vdupq_n_s32( 0 );
+    int32x4_t acc2 = vdupq_n_s32( 0 );
+    int32x4_t acc3 = vdupq_n_s32( 0 );
+    for( int y = 0; y < lengthY; y++, row0 += stride0, row1 += stride1 )
+    {
+      addSquaredDiffs8( acc0, acc1, row0, row1 );
+      addSquaredDiffs8( acc2, acc3, row0 + 8, row1 + 8 );
+    }
+    vst1q_u32( sums[j], horizontal_add_4d_u32x4( vreinterpretq_u32_s32( acc0 ), vreinterpretq_u32_s32( acc1 ),
+                                                 vreinterpretq_u32_s32( acc2 ), vreinterpretq_u32_s32( acc3 ) ) );
+  }
+}
+
+// width 8: the sum of each column first, then the columns of each part
+static void sumSquaredErrorParts8_neon( const Pel* src0, const ptrdiff_t stride0, const Pel* src1, const ptrdiff_t stride1,
+                                        const int lengthX, const int lengthY, const int numY, uint32_t sums[][4] )
+{
+  for( int j = 0; j < numY; j++, src0 += lengthY * stride0, src1 += lengthY * stride1 )
+  {
+    const Pel* row0 = src0;
+    const Pel* row1 = src1;
+    int32x4_t accLo = vdupq_n_s32( 0 );
+    int32x4_t accHi = vdupq_n_s32( 0 );
+    for( int y = 0; y < lengthY; y++, row0 += stride0, row1 += stride1 )
+    {
+      addSquaredDiffs8( accLo, accHi, row0, row1 );
+    }
+    vst1q_u32( sums[j], partSumsOfColumns( accLo, accHi, lengthX ) );
+  }
+}
+
+// width 4: the sum of each column first, then the columns of each part
+static void sumSquaredErrorParts4_neon( const Pel* src0, const ptrdiff_t stride0, const Pel* src1, const ptrdiff_t stride1,
+                                        const int lengthX, const int lengthY, const int numY, uint32_t sums[][4] )
+{
+  for( int j = 0; j < numY; j++, src0 += lengthY * stride0, src1 += lengthY * stride1 )
+  {
+    const Pel* row0 = src0;
+    const Pel* row1 = src1;
+    int32x4_t acc = vdupq_n_s32( 0 );
+    for( int y = 0; y < lengthY; y++, row0 += stride0, row1 += stride1 )
+    {
+      const int16x4_t a    = vld1_s16( row0 );
+      const int16x4_t b    = vld1_s16( row1 );
+      const int16x4_t diff = vsub_s16( a, b );
+      acc = vmlal_s16( acc, diff, diff );
+    }
+    vst1q_u32( sums[j], partSumsOfColumns( acc, vdupq_n_s32( 0 ), lengthX ) );
+  }
+}
+
+// width 2: the sum of each column first, then the columns of each part
+static void sumSquaredErrorParts2_neon( const Pel* src0, const ptrdiff_t stride0, const Pel* src1, const ptrdiff_t stride1,
+                                        const int lengthX, const int lengthY, const int numY, uint32_t sums[][4] )
+{
+  for( int j = 0; j < numY; j++, src0 += lengthY * stride0, src1 += lengthY * stride1 )
+  {
+    const Pel* row0 = src0;
+    const Pel* row1 = src1;
+    int32x4_t acc = vdupq_n_s32( 0 );
+    for( int y = 0; y < lengthY; y++, row0 += stride0, row1 += stride1 )
+    {
+      const int16x4_t a    = load_s16x2( row0 );
+      const int16x4_t b    = load_s16x2( row1 );
+      const int16x4_t diff = vsub_s16( a, b );
+      acc = vmlal_s16( acc, diff, diff );
+    }
+    vst1q_u32( sums[j], partSumsOfColumns( acc, vdupq_n_s32( 0 ), lengthX ) );
+  }
+}
+
+// The sums of squared errors of the numX x numY parts of lengthX x lengthY samples (Buffer.h: parts of up to 16 x 16
+// samples of up to 12 bits). A lane adds at most 64 squares of 12-bit differences (below 2^30) and a part's sum is below
+// 2^32, so the lanes and the final unsigned additions are exact.
+static void sumSquaredErrorParts_neon( const Pel* src0, const ptrdiff_t stride0, const Pel* src1, const ptrdiff_t stride1, const int lengthX, const int lengthY, const int numX, const int numY, uint32_t sums[][4] )
+{
+  const int width = lengthX * numX;
+  CHECKD( lengthX > 16 || lengthY > 16, "parts of up to 16 x 16 samples" );
+  CHECKD( width > 8 && numX != 4, "only four parts in a row from width 16 up" );
+  CHECKD( width <= 8 && lengthX > 4, "parts of the widths up to 8 are 2 or 4 wide" );
+  switch( width )
+  {
+  case 64:
+    sumSquaredErrorParts64_neon( src0, stride0, src1, stride1, lengthY, numY, sums );
+    break;
+  case 32:
+    sumSquaredErrorParts32_neon( src0, stride0, src1, stride1, lengthY, numY, sums );
+    break;
+  case 16:
+    sumSquaredErrorParts16_neon( src0, stride0, src1, stride1, lengthY, numY, sums );
+    break;
+  case 8:
+    sumSquaredErrorParts8_neon( src0, stride0, src1, stride1, lengthX, lengthY, numY, sums );
+    break;
+  case 4:
+    sumSquaredErrorParts4_neon( src0, stride0, src1, stride1, lengthX, lengthY, numY, sums );
+    break;
+  default:
+    CHECKD( width != 2, "the widths are 2 to 64" );
+    sumSquaredErrorParts2_neon( src0, stride0, src1, stride1, lengthX, lengthY, numY, sums );
+    break;
+  }
+}
+
 template<>
 void addAvg_strided_neon<16>( const Pel* src0, int src0Stride, const Pel* src1, int src1Stride, Pel* dest,
                               int destStride, int width, int height, unsigned rshift, int offset, const ClpRng& clpRng )
@@ -1136,6 +1199,36 @@ static void copyClip8_neon( const Pel* src, int srcStride, Pel* dst, int dstStri
   }
 }
 
+// dst = ClipPel( src ) of a block whose width is a multiple of 4. The encoder passes only width 4 (block widths are
+// powers of two, and multiples of 8 take copyClip8): two rows per vector. Wider blocks take copyClip8_neon for all
+// but their last 4 columns.
+static void copyClip4_neon( const Pel* src, int srcStride, Pel* dst, int dstStride, int width, int height,
+                            const ClpRng& clpRng )
+{
+  CHECKD( ( width & 3 ) != 0, "width must be a multiple of 4" );
+  if( width > 4 )
+  {
+    copyClip8_neon( src, srcStride, dst, dstStride, width - 4, height, clpRng );
+    src += width - 4;
+    dst += width - 4;
+  }
+  const int16x8_t vmin = vdupq_n_s16( clpRng.min() );
+  const int16x8_t vmax = vdupq_n_s16( clpRng.max() );
+  for( ; height >= 2; height -= 2, src += 2 * srcStride, dst += 2 * dstStride )
+  {
+    const int16x4_t a0 = vld1_s16( src );
+    const int16x4_t a1 = vld1_s16( src + srcStride );
+    const int16x8_t d  = vminq_s16( vmaxq_s16( vcombine_s16( a0, a1 ), vmin ), vmax );
+    vst1_s16( dst,             vget_low_s16( d ) );
+    vst1_s16( dst + dstStride, vget_high_s16( d ) );
+  }
+  if( height > 0 )
+  {
+    const int16x4_t a = vld1_s16( src );
+    vst1_s16( dst, vmin_s16( vmax_s16( a, vget_low_s16( vmin ) ), vget_low_s16( vmax ) ) );
+  }
+}
+
 // dest = ClipPel( src0 + src1 ) of a block 2 wide, two rows per vector
 static void reco2_neon( const Pel* src0, int src0Stride, const Pel* src1, int src1Stride, Pel* dest, int destStride,
                         int width, int height, const ClpRng& clpRng )
@@ -1185,41 +1278,6 @@ static void reco8_neon( const Pel* src0, int src0Stride, const Pel* src1, int sr
   }
 }
 
-// The block operations below serve AreaBuf::subtract, copyClip and reconstruct for blocks that are not contiguous (a
-// contiguous one takes copyClip_neon or recoCore_neon), by width: 2, multiples of 4 and multiples of 8. Like C and the
-// x86 kernels they hold for any Pel values: sub wraps, reco adds with saturation (which keeps the order of the sums, so
-// the clip gives C's result) and then clips.
-
-// dst = ClipPel( src ) of a block whose width is a multiple of 4. The encoder passes only width 4 (block widths are
-// powers of two, and multiples of 8 take copyClip8): two rows per vector. Wider blocks take copyClip8_neon for all
-// but their last 4 columns.
-static void copyClip4_neon( const Pel* src, int srcStride, Pel* dst, int dstStride, int width, int height,
-                            const ClpRng& clpRng )
-{
-  CHECKD( ( width & 3 ) != 0, "width must be a multiple of 4" );
-  if( width > 4 )
-  {
-    copyClip8_neon( src, srcStride, dst, dstStride, width - 4, height, clpRng );
-    src += width - 4;
-    dst += width - 4;
-  }
-  const int16x8_t vmin = vdupq_n_s16( clpRng.min() );
-  const int16x8_t vmax = vdupq_n_s16( clpRng.max() );
-  for( ; height >= 2; height -= 2, src += 2 * srcStride, dst += 2 * dstStride )
-  {
-    const int16x4_t a0 = vld1_s16( src );
-    const int16x4_t a1 = vld1_s16( src + srcStride );
-    const int16x8_t d  = vminq_s16( vmaxq_s16( vcombine_s16( a0, a1 ), vmin ), vmax );
-    vst1_s16( dst,             vget_low_s16( d ) );
-    vst1_s16( dst + dstStride, vget_high_s16( d ) );
-  }
-  if( height > 0 )
-  {
-    const int16x4_t a = vld1_s16( src );
-    vst1_s16( dst, vmin_s16( vmax_s16( a, vget_low_s16( vmin ) ), vget_low_s16( vmax ) ) );
-  }
-}
-
 // dest = ClipPel( src0 + src1 ) of a block whose width is a multiple of 4. The encoder passes only width 4 (block
 // widths are powers of two, and multiples of 8 take reco8): two rows per vector. Wider blocks take reco8_neon for all
 // but their last 4 columns.
@@ -1252,6 +1310,143 @@ static void reco4_neon( const Pel* src0, int src0Stride, const Pel* src1, int sr
     const int16x4_t a = vld1_s16( src0 );
     const int16x4_t b = vld1_s16( src1 );
     vst1_s16( dest, vmin_s16( vmax_s16( vqadd_s16( a, b ), vget_low_s16( vmin ) ), vget_low_s16( vmax ) ) );
+  }
+}
+
+// CIIP blend, as weightCiipCore. numIntra 1: the rounded average of res and src. Otherwise
+// res = ( unscale + 3 * scale + 2 ) >> 2, where numIntra picks the side weighted 3; that equals
+// vrhadd( vhadd( unscale, scale ), scale ): with unscale + scale = 2k + r (r = 0 or 1) both are
+// floor( ( k + scale + 1 + r / 2 ) / 2 ) = floor( ( k + scale + 1 ) / 2 ), exact for any Pel values.
+static void weightCiip_neon( Pel* res, const Pel* src, const int numSamples, int numIntra )
+{
+  CHECKD( ( numSamples & 15 ) != 0, "numSamples must be a multiple of 16" );
+  if( numIntra == 1 )
+  {
+    for( int n = 0; n < numSamples; n += 16 )
+    {
+      const int16x8_t r0 = vld1q_s16( res + n );
+      const int16x8_t r1 = vld1q_s16( res + n + 8 );
+      const int16x8_t s0 = vld1q_s16( src + n );
+      const int16x8_t s1 = vld1q_s16( src + n + 8 );
+      vst1q_s16( res + n,     vrhaddq_s16( r0, s0 ) );
+      vst1q_s16( res + n + 8, vrhaddq_s16( r1, s1 ) );
+    }
+  }
+  else
+  {
+    const Pel* scale   = numIntra ? src : res;
+    const Pel* unscale = numIntra ? res : src;
+    for( int n = 0; n < numSamples; n += 16 )
+    {
+      const int16x8_t s0 = vld1q_s16( scale + n );
+      const int16x8_t s1 = vld1q_s16( scale + n + 8 );
+      const int16x8_t u0 = vld1q_s16( unscale + n );
+      const int16x8_t u1 = vld1q_s16( unscale + n + 8 );
+      vst1q_s16( res + n,     vrhaddq_s16( vhaddq_s16( u0, s0 ), s0 ) );
+      vst1q_s16( res + n + 8, vrhaddq_s16( vhaddq_s16( u1, s1 ), s1 ) );
+    }
+  }
+}
+
+// GPM rounding, as roundGeoCore: dst = ClipPel( ( src + offset ) >> rshift ). The encoder's offset is the rounding half
+// plus IF_INTERNAL_OFFS, a multiple of 2^rshift, so this is a rounding shift of src (no int16 overflow) plus
+// offset >> rshift. The add saturates only where the clip cuts anyway; ClpRng::min() is 0, so vqshlu by 0 clips at 0.
+static void roundGeo_neon( const Pel* src, Pel* dst, const int numSamples, unsigned rshift, int offset,
+                           const ClpRng& clpRng )
+{
+  CHECKD( ( numSamples & 15 ) != 0, "numSamples must be a multiple of 16" );
+  CHECKD( ( offset & ( ( 1 << rshift ) - 1 ) ) != ( 1 << ( rshift - 1 ) ),
+          "offset must be the rounding half plus a multiple of 2^rshift" );
+  const int16x8_t  vshift  = vdupq_n_s16( -( int ) rshift );
+  const int16x8_t  voffset = vdupq_n_s16( offset >> rshift );
+  const uint16x8_t vmax    = vdupq_n_u16( clpRng.max() );
+  for( int n = 0; n < numSamples; n += 16 )
+  {
+    const int16x8_t a0 = vld1q_s16( src + n );
+    const int16x8_t a1 = vld1q_s16( src + n + 8 );
+    const int16x8_t r0 = vqaddq_s16( vrshlq_s16( a0, vshift ), voffset );
+    const int16x8_t r1 = vqaddq_s16( vrshlq_s16( a1, vshift ), voffset );
+    vst1q_s16( dst + n,     vreinterpretq_s16_u16( vminq_u16( vqshluq_n_s16( r0, 0 ), vmax ) ) );
+    vst1q_s16( dst + n + 8, vreinterpretq_s16_u16( vminq_u16( vqshluq_n_s16( r1, 0 ), vmax ) ) );
+  }
+}
+
+// Affine PROF dMv rounding, as roundAffineMv and Clip3: v = clip( ( v + 2^(nShift-1) - ( v >= 0 ) ) >> nShift ). Adding
+// the v > 0 mask (-1) before a rounding shift gives the same; at v == 0 both give 0.
+static void roundIntVector_neon( int* v, int size, unsigned int nShift, const int dmvLimit )
+{
+  CHECKD( ( size & 15 ) != 0, "size must be a multiple of 16" );
+  const int32x4_t vshift = vdupq_n_s32( -( int ) nShift );
+  const int32x4_t vmin   = vdupq_n_s32( -dmvLimit );
+  const int32x4_t vmax   = vdupq_n_s32( dmvLimit );
+  const int32x4_t vzero  = vdupq_n_s32( 0 );
+  for( int i = 0; i < size; i += 16 )
+  {
+    const int32x4_t a0 = vld1q_s32( v + i );
+    const int32x4_t a1 = vld1q_s32( v + i + 4 );
+    const int32x4_t a2 = vld1q_s32( v + i + 8 );
+    const int32x4_t a3 = vld1q_s32( v + i + 12 );
+    // the v > 0 masks are -1
+    const int32x4_t r0 = vrshlq_s32( vaddq_s32( a0, vreinterpretq_s32_u32( vcgtq_s32( a0, vzero ) ) ), vshift );
+    const int32x4_t r1 = vrshlq_s32( vaddq_s32( a1, vreinterpretq_s32_u32( vcgtq_s32( a1, vzero ) ) ), vshift );
+    const int32x4_t r2 = vrshlq_s32( vaddq_s32( a2, vreinterpretq_s32_u32( vcgtq_s32( a2, vzero ) ) ), vshift );
+    const int32x4_t r3 = vrshlq_s32( vaddq_s32( a3, vreinterpretq_s32_u32( vcgtq_s32( a3, vzero ) ) ), vshift );
+    vst1q_s32( v + i,      vminq_s32( vmaxq_s32( r0, vmin ), vmax ) );
+    vst1q_s32( v + i + 4,  vminq_s32( vmaxq_s32( r1, vmin ), vmax ) );
+    vst1q_s32( v + i + 8,  vminq_s32( vmaxq_s32( r2, vmin ), vmax ) );
+    vst1q_s32( v + i + 12, vminq_s32( vmaxq_s32( r3, vmin ), vmax ) );
+  }
+}
+
+// dst[0 .. n-1] = value. A run of 4 and more not covered by whole stores ends with one that overlaps the one before
+// (same value).
+static inline void fillRun_neon( Pel* dst, const int n, const Pel value )
+{
+  const int16x8_t v = vdupq_n_s16( value );
+  if( n >= 8 )
+  {
+    int x = 0;
+    for( ; x + 16 <= n; x += 16 )
+    {
+      vst1q_s16( dst + x,     v );
+      vst1q_s16( dst + x + 8, v );
+    }
+    if( x + 8 < n )
+    {
+      vst1q_s16( dst + x, v );
+    }
+    if( x < n )
+    {
+      vst1q_s16( dst + n - 8, v );
+    }
+  }
+  else if( n >= 4 )
+  {
+    vst1_s16( dst,         vget_low_s16( v ) );
+    vst1_s16( dst + n - 4, vget_low_s16( v ) );
+  }
+  else
+  {
+    for( int x = 0; x < n; x++ )
+    {
+      dst[x] = value;
+    }
+  }
+}
+
+// padHorizontalCore: each row's first and last sample repeated over the left and right margins
+static void padHorizontal_neon( Pel* src, const ptrdiff_t stride, const int width, const int height, const int marginLeft,
+                                const int marginRight )
+{
+  for( int y = 0; y < height; y++, src += stride )
+  {
+    // both edge samples read before the left fill (its stores may alias src[width - 1] for the compiler);
+    // an edge sample is read only when its margin is filled, since callers pad one side of a CTU row while
+    // other threads may still be writing the opposite edge
+    const Pel lftPel = marginLeft > 0 ? src[0] : 0;
+    const Pel rgtPel = marginRight > 0 ? src[width - 1] : 0;
+    if( marginLeft > 0 )  fillRun_neon( src - marginLeft, marginLeft, lftPel );
+    if( marginRight > 0 ) fillRun_neon( src + width, marginRight, rgtPel );
   }
 }
 
@@ -2074,202 +2269,147 @@ static uint64_t sumSquaredError_neon( const Pel* src0, const ptrdiff_t stride0, 
   return sumSquaredError_common<SquareSumNeon>( src0, stride0, src1, stride1, width, height );
 }
 
-// adds the squared differences of eight samples: the first four to accLo, the last four to accHi
-static inline void addSquaredDiffs8( int32x4_t& accLo, int32x4_t& accHi, const Pel* src0, const Pel* src1 )
+// sum( p >> shift ) over a block (the tune film's mean luma: whole pictures). Two values p >> shift of up to 10 bits
+// add up within 16 bits; per row the 32-bit pair sums cannot overflow ( width x 2^11 ), and they are widened to 64 bits
+// per row. The last width % 8 samples of a row are added one by one.
+static int64_t sumShifted_neon( const Pel* src, const ptrdiff_t stride, const int width, const int height, const int shift )
 {
-  const int16x8_t a    = vld1q_s16( src0 );
-  const int16x8_t b    = vld1q_s16( src1 );
-  const int16x8_t diff = vsubq_s16( a, b );
-  accLo = vmlal_s16( accLo, vget_low_s16( diff ), vget_low_s16( diff ) );
-  accHi = vmlal_s16( accHi, vget_high_s16( diff ), vget_high_s16( diff ) );
-}
-
-// the four part sums of a row of parts of width 32 or 64 from a low and a high accumulator per part
-static inline uint32x4_t partSumsLoHi( const int32x4_t accLo0, const int32x4_t accHi0, const int32x4_t accLo1,
-                                       const int32x4_t accHi1, const int32x4_t accLo2, const int32x4_t accHi2,
-                                       const int32x4_t accLo3, const int32x4_t accHi3 )
-{
-  const int32x4_t acc0 = vaddq_s32( accLo0, accHi0 );
-  const int32x4_t acc1 = vaddq_s32( accLo1, accHi1 );
-  const int32x4_t acc2 = vaddq_s32( accLo2, accHi2 );
-  const int32x4_t acc3 = vaddq_s32( accLo3, accHi3 );
-  return horizontal_add_4d_u32x4( vreinterpretq_u32_s32( acc0 ), vreinterpretq_u32_s32( acc1 ),
-                                  vreinterpretq_u32_s32( acc2 ), vreinterpretq_u32_s32( acc3 ) );
-}
-
-// the part sums of a row of parts of width 8 or less from its column sums (columns 0-3 in accLo, 4-7 in accHi, the
-// lanes past the width 0): the parts of 2 columns are the pair sums, those of 4 two of them
-static inline uint32x4_t partSumsOfColumns( const int32x4_t accLo, const int32x4_t accHi, const int lengthX )
-{
-  int32x4_t pairs = pairwise_add_s32x4( accLo, accHi );
-  if( lengthX == 4 )
+  const int16x8_t negShift = vdupq_n_s16( -shift );
+  int64x2_t       acc      = vdupq_n_s64( 0 );
+  int64_t         tail     = 0;
+  for( int y = 0; y < height; y++, src += stride )
   {
-    pairs = pairwise_add_s32x4( pairs, pairs );
-  }
-  return vreinterpretq_u32_s32( pairs );
-}
-
-// width 64: four parts of 16 columns (two vectors each)
-static void sumSquaredErrorParts64_neon( const Pel* src0, const ptrdiff_t stride0, const Pel* src1, const ptrdiff_t stride1,
-                                         const int lengthY, const int numY, uint32_t sums[][4] )
-{
-  for( int j = 0; j < numY; j++, src0 += lengthY * stride0, src1 += lengthY * stride1 )
-  {
-    const Pel* row0 = src0;
-    const Pel* row1 = src1;
-    int32x4_t accLo0 = vdupq_n_s32( 0 ), accHi0 = vdupq_n_s32( 0 );
-    int32x4_t accLo1 = vdupq_n_s32( 0 ), accHi1 = vdupq_n_s32( 0 );
-    int32x4_t accLo2 = vdupq_n_s32( 0 ), accHi2 = vdupq_n_s32( 0 );
-    int32x4_t accLo3 = vdupq_n_s32( 0 ), accHi3 = vdupq_n_s32( 0 );
-    for( int y = 0; y < lengthY; y++, row0 += stride0, row1 += stride1 )
+    int32x4_t rowSum = vdupq_n_s32( 0 );
+    int       x      = 0;
+    for( ; x + 16 <= width; x += 16 )
     {
-      addSquaredDiffs8( accLo0, accHi0, row0, row1 );
-      addSquaredDiffs8( accLo1, accHi1, row0 + 16, row1 + 16 );
-      addSquaredDiffs8( accLo2, accHi2, row0 + 32, row1 + 32 );
-      addSquaredDiffs8( accLo3, accHi3, row0 + 48, row1 + 48 );
-      addSquaredDiffs8( accLo0, accHi0, row0 + 8, row1 + 8 );
-      addSquaredDiffs8( accLo1, accHi1, row0 + 24, row1 + 24 );
-      addSquaredDiffs8( accLo2, accHi2, row0 + 40, row1 + 40 );
-      addSquaredDiffs8( accLo3, accHi3, row0 + 56, row1 + 56 );
+      const int16x8_t p0 = vld1q_s16( &src[x] );
+      const int16x8_t p1 = vld1q_s16( &src[x + 8] );
+      rowSum = vpadalq_s16( rowSum, vaddq_s16( vshlq_s16( p0, negShift ), vshlq_s16( p1, negShift ) ) );
     }
-    vst1q_u32( sums[j], partSumsLoHi( accLo0, accHi0, accLo1, accHi1, accLo2, accHi2, accLo3, accHi3 ) );
-  }
-}
-
-// width 32: four parts of 8 columns (a vector each)
-static void sumSquaredErrorParts32_neon( const Pel* src0, const ptrdiff_t stride0, const Pel* src1, const ptrdiff_t stride1,
-                                         const int lengthY, const int numY, uint32_t sums[][4] )
-{
-  for( int j = 0; j < numY; j++, src0 += lengthY * stride0, src1 += lengthY * stride1 )
-  {
-    const Pel* row0 = src0;
-    const Pel* row1 = src1;
-    int32x4_t accLo0 = vdupq_n_s32( 0 ), accHi0 = vdupq_n_s32( 0 );
-    int32x4_t accLo1 = vdupq_n_s32( 0 ), accHi1 = vdupq_n_s32( 0 );
-    int32x4_t accLo2 = vdupq_n_s32( 0 ), accHi2 = vdupq_n_s32( 0 );
-    int32x4_t accLo3 = vdupq_n_s32( 0 ), accHi3 = vdupq_n_s32( 0 );
-    for( int y = 0; y < lengthY; y++, row0 += stride0, row1 += stride1 )
+    if( x + 8 <= width )
     {
-      addSquaredDiffs8( accLo0, accHi0, row0, row1 );
-      addSquaredDiffs8( accLo1, accHi1, row0 + 8, row1 + 8 );
-      addSquaredDiffs8( accLo2, accHi2, row0 + 16, row1 + 16 );
-      addSquaredDiffs8( accLo3, accHi3, row0 + 24, row1 + 24 );
+      const int16x8_t p = vld1q_s16( &src[x] );
+      rowSum = vpadalq_s16( rowSum, vshlq_s16( p, negShift ) );
+      x += 8;
     }
-    vst1q_u32( sums[j], partSumsLoHi( accLo0, accHi0, accLo1, accHi1, accLo2, accHi2, accLo3, accHi3 ) );
-  }
-}
-
-// width 16: four parts of 4 columns, the halves of each vector of 8, one accumulator per part
-static void sumSquaredErrorParts16_neon( const Pel* src0, const ptrdiff_t stride0, const Pel* src1, const ptrdiff_t stride1,
-                                         const int lengthY, const int numY, uint32_t sums[][4] )
-{
-  for( int j = 0; j < numY; j++, src0 += lengthY * stride0, src1 += lengthY * stride1 )
-  {
-    const Pel* row0 = src0;
-    const Pel* row1 = src1;
-    int32x4_t acc0 = vdupq_n_s32( 0 );
-    int32x4_t acc1 = vdupq_n_s32( 0 );
-    int32x4_t acc2 = vdupq_n_s32( 0 );
-    int32x4_t acc3 = vdupq_n_s32( 0 );
-    for( int y = 0; y < lengthY; y++, row0 += stride0, row1 += stride1 )
+    acc = vpadalq_s32( acc, rowSum );
+    for( ; x < width; x++ )
     {
-      addSquaredDiffs8( acc0, acc1, row0, row1 );
-      addSquaredDiffs8( acc2, acc3, row0 + 8, row1 + 8 );
+      tail += src[x] >> shift;
     }
-    vst1q_u32( sums[j], horizontal_add_4d_u32x4( vreinterpretq_u32_s32( acc0 ), vreinterpretq_u32_s32( acc1 ),
-                                                 vreinterpretq_u32_s32( acc2 ), vreinterpretq_u32_s32( acc3 ) ) );
   }
+  return tail + horizontal_add_s64x2( acc );
 }
 
-// width 8: the sum of each column first, then the columns of each part
-static void sumSquaredErrorParts8_neon( const Pel* src0, const ptrdiff_t stride0, const Pel* src1, const ptrdiff_t stride1,
-                                        const int lengthX, const int lengthY, const int numY, uint32_t sums[][4] )
+// Per 8x8 block of a row of numBlocks blocks, the sum of p >> shift and of its squares (the tune grain's variance
+// boost). For values p >> shift of up to 10 bits the column sums of the 8 rows fit 16 bits and the squares' sums 32 bits.
+static void blockSumsShifted8x8_neon( const Pel* src, const ptrdiff_t stride, const int numBlocks, const int shift, int* sum, int* sumSquares )
 {
-  for( int j = 0; j < numY; j++, src0 += lengthY * stride0, src1 += lengthY * stride1 )
+  const int16x8_t negShift = vdupq_n_s16( -shift );
+  for( int b = 0; b < numBlocks; b++, src += 8 )
   {
-    const Pel* row0 = src0;
-    const Pel* row1 = src1;
-    int32x4_t accLo = vdupq_n_s32( 0 );
-    int32x4_t accHi = vdupq_n_s32( 0 );
-    for( int y = 0; y < lengthY; y++, row0 += stride0, row1 += stride1 )
+    int16x8_t cols = vdupq_n_s16( 0 );
+    int32x4_t sqLo = vdupq_n_s32( 0 );
+    int32x4_t sqHi = vdupq_n_s32( 0 );
+    for( int h = 0; h < 8; h++ )
     {
-      addSquaredDiffs8( accLo, accHi, row0, row1 );
+      const int16x8_t v = vld1q_s16( &src[h * stride] );
+      const int16x8_t p = vshlq_s16( v, negShift );
+      cols = vaddq_s16( cols, p );
+      sqLo = vmlal_s16( sqLo, vget_low_s16( p ), vget_low_s16( p ) );
+      sqHi = vmlal_s16( sqHi, vget_high_s16( p ), vget_high_s16( p ) );
     }
-    vst1q_u32( sums[j], partSumsOfColumns( accLo, accHi, lengthX ) );
+    sum[b]        = horizontal_add_long_s16x8( cols );
+    sumSquares[b] = horizontal_add_s32x4( vaddq_s32( sqLo, sqHi ) );
   }
 }
 
-// width 4: the sum of each column first, then the columns of each part
-static void sumSquaredErrorParts4_neon( const Pel* src0, const ptrdiff_t stride0, const Pel* src1, const ptrdiff_t stride1,
-                                        const int lengthX, const int lengthY, const int numY, uint32_t sums[][4] )
+// One vector of Immerkaer's noise estimate below, 8 samples: the Laplacian's magnitude rounded to 8 bits, and in smooth
+// all ones where the gradient | gx | + | gy | is below limit. With a, r, b the rows above, at and below the sample and
+// L, C, R the columns left of, at and right of it: gx = ( aL + bL + 2 rL ) - ( aR + bR + 2 rR ),
+// gy = ( aL + aR + 2 aC ) - ( bL + bR + 2 bC ) and L = ( 4 rC + aL + bL + aR + bR ) - 2 ( rL + rR + aC + bC ), each the
+// difference of two non-negative sums of up to 8 x 1023, so their magnitudes are absolute differences in 16 bits.
+// vrshlq_u16 by -shift is the rounding ( v + half ) >> shift.
+static inline uint16x8_t smoothLaplacian8_neon( const Pel* above, const Pel* row, const Pel* below, const int16x8_t limit,
+                                                const int16x8_t negShift, uint16x8_t& smooth )
 {
-  for( int j = 0; j < numY; j++, src0 += lengthY * stride0, src1 += lengthY * stride1 )
+  const int16x8_t aL = vld1q_s16( above - 1 );
+  const int16x8_t aC = vld1q_s16( above );
+  const int16x8_t aR = vld1q_s16( above + 1 );
+  const int16x8_t rL = vld1q_s16( row - 1 );
+  const int16x8_t rC = vld1q_s16( row );
+  const int16x8_t rR = vld1q_s16( row + 1 );
+  const int16x8_t bL = vld1q_s16( below - 1 );
+  const int16x8_t bC = vld1q_s16( below );
+  const int16x8_t bR = vld1q_s16( below + 1 );
+
+  const int16x8_t colL = vaddq_s16( aL, bL );
+  const int16x8_t colR = vaddq_s16( aR, bR );
+  const int16x8_t rowA = vaddq_s16( aL, aR );
+  const int16x8_t rowB = vaddq_s16( bL, bR );
+  const int16x8_t gxL  = vmlaq_n_s16( colL, rL, 2 );
+  const int16x8_t gxR  = vmlaq_n_s16( colR, rR, 2 );
+  const int16x8_t gyA  = vmlaq_n_s16( rowA, aC, 2 );
+  const int16x8_t gyB  = vmlaq_n_s16( rowB, bC, 2 );
+  const int16x8_t gradient = vabaq_s16( vabdq_s16( gxL, gxR ), gyA, gyB );
+  smooth = vcltq_s16( gradient, limit );
+
+  const int16x8_t ring   = vaddq_s16( vaddq_s16( rL, rR ), vaddq_s16( aC, bC ) );
+  const int16x8_t centre = vmlaq_n_s16( vaddq_s16( colL, colR ), rC, 4 );
+  const int16x8_t absLap = vabdq_s16( centre, vaddq_s16( ring, ring ) );
+  return vrshlq_u16( vreinterpretq_u16_s16( absLap ), negShift );
+}
+
+// Immerkaer's noise estimate (the tune film's noise gate, PelBufferOps::smoothLaplacianSums). For samples of up to 10
+// bits the gradient and the Laplacian fit 16 bits. The gradient's rounding to 8 bits is folded into the threshold:
+// ( g + half ) >> shift < t  <=>  g < ( t << shift ) - half. Per row, 16-bit lanes count the smooth samples (at most
+// width / 8 + 1 per lane) and 32-bit lanes add the rounded Laplacians' pair sums; the sums are widened to 64 bits per
+// row. The last vector of a row ends at column width - 2 and overlaps the one before it; its lanes for the columns
+// already summed are masked out (all of them when ( width - 2 ) % 8 is 0).
+static void smoothLaplacianSums_neon( const Pel* src, const ptrdiff_t stride, const int width, const int height, const int bitDepth,
+                                      const int edgeThreshold, int64_t& sum, int64_t& count )
+{
+  if( bitDepth > 10 || width < 10 )
   {
-    const Pel* row0 = src0;
-    const Pel* row1 = src1;
-    int32x4_t acc = vdupq_n_s32( 0 );
-    for( int y = 0; y < lengthY; y++, row0 += stride0, row1 += stride1 )
+    smoothLaplacianSumsCore( src, stride, width, height, bitDepth, edgeThreshold, sum, count );
+    return;
+  }
+  static const int16_t laneIndex[8] = { 0, 1, 2, 3, 4, 5, 6, 7 };
+  const int        shift     = bitDepth - 8;
+  const int        half      = ( 1 << shift ) >> 1;
+  const int16x8_t  limit     = vdupq_n_s16( int16_t( Clip3( -32768, 32767, ( edgeThreshold << shift ) - half ) ) );
+  const int16x8_t  negShift  = vdupq_n_s16( -shift );
+  const int        xLast     = width - 9;
+  const int        lastDrop  = 8 - ( width - 2 ) % 8;   // the lanes of the last vector that the loop has summed
+  const uint16x8_t lastKeep  = vcgeq_s16( vld1q_s16( laneIndex ), vdupq_n_s16( int16_t( lastDrop ) ) );
+  uint64x2_t       accSum    = vdupq_n_u64( 0 );
+  uint32x4_t       accCount  = vdupq_n_u32( 0 );
+  for( int y = 1; y < height - 1; y++ )
+  {
+    const Pel* above    = src + ( y - 1 ) * stride;
+    const Pel* row      = src + y * stride;
+    const Pel* below    = src + ( y + 1 ) * stride;
+    uint32x4_t rowSum   = vdupq_n_u32( 0 );
+    uint16x8_t rowCount = vdupq_n_u16( 0 );
+    for( int x = 1; x + 8 < width; x += 8 )
     {
-      const int16x4_t a    = vld1_s16( row0 );
-      const int16x4_t b    = vld1_s16( row1 );
-      const int16x4_t diff = vsub_s16( a, b );
-      acc = vmlal_s16( acc, diff, diff );
+      uint16x8_t       smooth;
+      const uint16x8_t lap = smoothLaplacian8_neon( above + x, row + x, below + x, limit, negShift, smooth );
+      rowSum   = vpadalq_u16( rowSum, vandq_u16( lap, smooth ) );
+      rowCount = vsubq_u16( rowCount, smooth );
     }
-    vst1q_u32( sums[j], partSumsOfColumns( acc, vdupq_n_s32( 0 ), lengthX ) );
-  }
-}
+    uint16x8_t       smooth;
+    const uint16x8_t lap  = smoothLaplacian8_neon( above + xLast, row + xLast, below + xLast, limit, negShift, smooth );
+    const uint16x8_t keep = vandq_u16( smooth, lastKeep );
+    rowSum   = vpadalq_u16( rowSum, vandq_u16( lap, keep ) );
+    rowCount = vsubq_u16( rowCount, keep );
 
-// width 2: the sum of each column first, then the columns of each part
-static void sumSquaredErrorParts2_neon( const Pel* src0, const ptrdiff_t stride0, const Pel* src1, const ptrdiff_t stride1,
-                                        const int lengthX, const int lengthY, const int numY, uint32_t sums[][4] )
-{
-  for( int j = 0; j < numY; j++, src0 += lengthY * stride0, src1 += lengthY * stride1 )
-  {
-    const Pel* row0 = src0;
-    const Pel* row1 = src1;
-    int32x4_t acc = vdupq_n_s32( 0 );
-    for( int y = 0; y < lengthY; y++, row0 += stride0, row1 += stride1 )
-    {
-      const int16x4_t a    = load_s16x2( row0 );
-      const int16x4_t b    = load_s16x2( row1 );
-      const int16x4_t diff = vsub_s16( a, b );
-      acc = vmlal_s16( acc, diff, diff );
-    }
-    vst1q_u32( sums[j], partSumsOfColumns( acc, vdupq_n_s32( 0 ), lengthX ) );
+    accSum   = vpadalq_u32( accSum, rowSum );
+    accCount = vpadalq_u16( accCount, rowCount );
   }
-}
-
-// The sums of squared errors of the numX x numY parts of lengthX x lengthY samples (Buffer.h: parts of up to 16 x 16
-// samples of up to 12 bits). A lane adds at most 64 squares of 12-bit differences (below 2^30) and a part's sum is below
-// 2^32, so the lanes and the final unsigned additions are exact.
-static void sumSquaredErrorParts_neon( const Pel* src0, const ptrdiff_t stride0, const Pel* src1, const ptrdiff_t stride1, const int lengthX, const int lengthY, const int numX, const int numY, uint32_t sums[][4] )
-{
-  const int width = lengthX * numX;
-  CHECKD( lengthX > 16 || lengthY > 16, "parts of up to 16 x 16 samples" );
-  CHECKD( width > 8 && numX != 4, "only four parts in a row from width 16 up" );
-  CHECKD( width <= 8 && lengthX > 4, "parts of the widths up to 8 are 2 or 4 wide" );
-  switch( width )
-  {
-  case 64:
-    sumSquaredErrorParts64_neon( src0, stride0, src1, stride1, lengthY, numY, sums );
-    break;
-  case 32:
-    sumSquaredErrorParts32_neon( src0, stride0, src1, stride1, lengthY, numY, sums );
-    break;
-  case 16:
-    sumSquaredErrorParts16_neon( src0, stride0, src1, stride1, lengthY, numY, sums );
-    break;
-  case 8:
-    sumSquaredErrorParts8_neon( src0, stride0, src1, stride1, lengthX, lengthY, numY, sums );
-    break;
-  case 4:
-    sumSquaredErrorParts4_neon( src0, stride0, src1, stride1, lengthX, lengthY, numY, sums );
-    break;
-  default:
-    CHECKD( width != 2, "the widths are 2 to 64" );
-    sumSquaredErrorParts2_neon( src0, stride0, src1, stride1, lengthX, lengthY, numY, sums );
-    break;
-  }
+  sum   = int64_t( horizontal_add_u64x2( accSum ) );
+  count = int64_t( horizontal_add_u32x4( accCount ) );
 }
 
 template<>
@@ -2317,6 +2457,7 @@ void PelBufferOps::_initPelBufOpsARM<NEON>()
   mipUpsampleHor = mipUpsampleHor_neon;
   mipUpsampleVer = mipUpsampleVer_neon;
   addAvg8  = addAvg_strided_neon<8>;
+  sumSquaredErrorParts = sumSquaredErrorParts_neon;
   wghtAvg4 = addWghtAvg4_neon;
   wghtAvg8 = addWghtAvg8_neon;
   addAvg16 = addAvg_strided_neon<16>;
@@ -2325,8 +2466,11 @@ void PelBufferOps::_initPelBufOpsARM<NEON>()
   geoPrefixSums = geoPrefixSums_neon;
   geoRunSads    = geoRunSads_neon;
 
-  sumSquaredError      = sumSquaredError_neon;
-  sumSquaredErrorParts = sumSquaredErrorParts_neon;
+  sumSquaredError = sumSquaredError_neon;
+
+  sumShifted          = sumShifted_neon;
+  blockSumsShifted8x8 = blockSumsShifted8x8_neon;
+  smoothLaplacianSums = smoothLaplacianSums_neon;
 }
 
 } // namespace vvenc

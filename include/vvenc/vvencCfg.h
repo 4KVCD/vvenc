@@ -123,6 +123,13 @@ typedef enum
  VVENC_TOOLTEST  = 255,
 }vvencPresetMode;
 
+typedef enum
+{
+  VVENC_TUNE_NONE  = 0,
+  VVENC_TUNE_GRAIN = 1,        // keep film grain: SVT-AV1-HDR --tune 6 (film grain), as in its Tritium tree
+  VVENC_TUNE_FILM  = 2,        // keep the look of film: SVT-AV1-Essential --distortion-bias-preset 2
+}vvencTuneMode;
+
 /**
   \ingroup VVEnc
   The class SliceType enumerates several supported slice types.
@@ -813,44 +820,57 @@ typedef struct vvenc_config
                                                                                          // in place of the temporal layers' QP offsets, scaled by this 5-bit fixed point value (default 0: off),
                                                                                          // e.g. VVENC_SET_CUTREE_PIC_STRENGTH(2.0); at constant QP the encoder codes at QP + round( 3 + 2 * strength ),
                                                                                          // to offset the lower QPs of the referenced pictures (calibrated at strength 2, GOP 32)
+
+  // Psychovisual tune, ported from SVT-AV1-HDR and SVT-AV1-Essential (option names, ranges and meanings are theirs).
+  // vvenc_init_tune sets a tune's values; every field below can be changed after it. Defaults: everything off.
+  int8_t              m_tune;                                                            // vvencTuneMode (0: none, 1: grain, 2: film), set by vvenc_init_tune
+  int8_t              m_fgaMaxTempDepth;                                                 // Film grain analysis: the pictures up to this temporal layer are analysed (default 0: key pictures only, the first coded picture of every GOP; a depth above the GOP's highest layer means all pictures)
+#define VVENC_SET_AC_BIAS(s) ((uint8_t)((s)*16+0.5))
+  uint8_t             m_acBiasVal;                                                       // AC bias: the loss of the source's AC energy (Hadamard) added to the distortion of every full-RD
+                                                                                         // decision, as a fixed point value with 4 fractional bits [0...8.0] (default 0: off),
+                                                                                         // e.g. VVENC_SET_AC_BIAS(4.0); 10-bit internal depth only
+  int8_t              m_txBias;                                                          // TX bias: distortion factors against intra 64x64 transforms and the smoothing interpolation filter
+                                                                                         // (0: off (default), 1: all of Essential's factors, 2: transform size and interpolation filter, 3: interpolation filter only)
+  int8_t              m_fastAMVR;                                                        // 1: no AMVR search where the best mode is skip, where the motion search with quarter-sample MVDs costs more than
+                                                                                         // 1.1 times the best mode or its largest MVD is below half a sample, and no 4-sample MVDs where that MVD
+                                                                                         // is below 4 samples (default 0: off)
+  int8_t              m_varianceBoostStrength;                                           // variance boost: a lower QP for 64x64 blocks with low 8x8 variances (0: off (default), 1 ... 4)
+  int8_t              m_varianceOctile;                                                  // variance boost: the octile of a block's 8x8 variances that decides its boost (1 ... 8, default 5)
+  int8_t              m_varianceBoostCurve;                                              // variance boost: its curve (0: SVT-AV1's default curve, 3: its curve for PQ video, -1: auto, 3 for PQ video, else 0 (default))
+#define VVENC_SET_QP_SCALE_COMPRESS_STRENGTH(s) ((uint8_t)((s)*16+0.5))
+  uint8_t             m_qpScaleCompressStrengthVal;                                      // with a tune: compression of the pictures' QP differences of the tune's TPL picture QPs, as a fixed point
+                                                                                         // value with 4 fractional bits [0...8.0] (default 0: off), e.g. VVENC_SET_QP_SCALE_COMPRESS_STRENGTH(1.0)
+  int8_t              m_noiseNormStrength;                                               // noise normalization: luma levels raised where that brings them nearer their coefficient
+                                                                                         // (0: off (default), 1 ... 4); not with DepQuant
+  int8_t              m_sharpness;                                                       // sharpness: a larger rounding offset of the plain quantizer in blocks coded below the QP of the
+                                                                                         // pictures nothing depends on (0: off (default), 1 ... 7)
+  int8_t              m_luminanceQpBias;                                                 // luminance QP bias: a lower QP for dark pictures above temporal layer 0 (0: off (default), 1 ... 100)
+  // the next eight fields in place of the first of six reserved doubles: the same layout on every ABI
+  int8_t              m_qmMin;                                                           // quantization matrices: the lowest (steepest) of AV1's matrix levels for luma (0 ... 15; 15: flat (default));
+                                                                                         // matrices are on when m_qmMin or m_chromaQmMin is below 15
+  int8_t              m_qmMax;                                                           // quantization matrices: the highest matrix level for luma (m_qmMin ... 15, default 15)
+  int8_t              m_chromaQmMin;                                                     // quantization matrices: the lowest matrix level for chroma (0 ... 15, default 15)
+  int8_t              m_chromaQmMax;                                                     // quantization matrices: the highest matrix level for chroma (m_chromaQmMin ... 15, default 15)
+  int8_t              m_tfStrength;                                                      // MCTF's filter strength from SVT-AV1's temporal-filter decay at this strength (0 ... 4,
+                                                                                         // -1: VVenC's own MCTF strengths (default))
+  int8_t              m_sharpTx;                                                         // sharp TX: luma levels decided by distortion alone, without RDOQ's rate term (0: off (default), 1: on); not with DepQuant
+  int8_t              m_adaptiveIntra;                                                   // adaptive intra refresh (0: off, 1: I pictures where they pay at scene cuts and in the slice type adaptation, I pictures up to IntraPeriod + GOPSize - 1 apart and GOPSize + 1 pictures more delay, 2: the cost test for the slice type adaptation only)
   int8_t              m_cuTreeLookAheadGOPs;                                             // GOPs the CU tree looks ahead (BIM 1), never more than the intra period (at least 1 GOP): 1 to 4
                                                                                          // (default -1: automatic, 1); each extra GOP costs one GOP of pictures in memory and of delay,
                                                                                          // none once the window reaches the intra period
-  int8_t              m_fgaMaxTempDepth;                                                 // Film grain analysis: the pictures up to this temporal layer are analysed (default 0: key pictures only, the first coded picture of every GOP; a depth above the GOP's highest layer means all pictures)
+  // the next five fields (experimental, local) in place of the second of six reserved doubles: the same layout on every ABI
   int8_t              m_keepHighBand;                                                    // experimental: 1: keep more fine detail at high rates (with DepQuant, on slices up to QP 27): a QT split of square CUs over 32 whose
                                                                                          // finest detail a 64-point transform would zero, and a trellis that keeps more of a luma transform's upper frequencies (default 0: off)
-  int8_t              m_adaptiveIntra;                                                   // adaptive intra refresh (0: off, 1: I pictures where they pay at scene cuts and in the slice type adaptation, 2: the cost test for the slice type adaptation only)
   int8_t              m_fastMTTRefine;                                                   // 1: inter pictures whose MTT depth limit is the highest of the encode's (MaxMTTDepth) and 2 or 3 search BT / TT
                                                                                          // splits with that limit lowered by one first, then search again with the full depth only the splits
                                                                                          // that could win (default 0: off)
   int8_t              m_fastMEBelowSkip;                                                 // 1: no motion search (ME and AMVR) in the parts of a split block whose best mode without a split is skip (default 0: off)
-  int8_t              m_fastAMVR;                                                        // 1: no AMVR search where the best mode is skip, where the motion search with quarter-sample MVDs costs more than
-                                                                                         // 1.1 times the best mode or its largest MVD is below half a sample, and no 4-sample MVDs where that MVD
-                                                                                         // is below 4 samples (default 0: off)
-  int8_t              m_reservedInt8_5[5];                                               // with the fields above in place of the first of six reserved doubles: the same layout on every ABI
-  double              m_reservedDouble[5];
   int8_t              m_veryLowQPSpeedUp;                                                // experimental: turn off tools that save no bytes at very low QPs; 0: off (default), 1: on, 2: below QP 16
                                                                                          // (with two rate-control passes the second pass decides; off with one)
   int8_t              m_mctfKeepDetail;                                                  // experimental: MCTF keeps the fine band of noisy sources; 0: off (default), 1: on, 2: below QP 16
                                                                                          // (with two rate-control passes the second pass decides; off with one)
-#define VVENC_SET_PSYRD_STRENGTH(s) ((uint8_t)((s)*64+0.5))
-  uint8_t             m_psyRdStrengthVal;                                                // psy-rd: keeps film grain and fine texture by weighing the fine luma texture energy a block's reconstruction loses
-                                                                                         // or adds against the source in the mode and residual decisions, as a multiplier with 6 fractional bits
-                                                                                         // (0 ... 255, i.e. 0 ... 3.98; default 0: off; 1.0 is the grain tune's strength)
-                                                                                         // for convenience use VVENC_SET_PSYRD_STRENGTH, e.g. VVENC_SET_PSYRD_STRENGTH(1.0)
-  int8_t              m_flatInterQP;                                                     // 1: all inter pictures at base QP + 5 (no GOP QP offsets), the I picture at that QP plus IntraQPOffset (needs QPA off; with rate control the levels stay equal; default 0)
-  int8_t              m_ccalfOnly;                                                       // 1: the luma and chroma ALF filters stay off and only CCALF filters the chroma (needs ALF and CCALF on; with 4:0:0 it turns ALF off; default 0)
-#define VVENC_SET_LEVEL_LAMBDA(s) ((uint8_t)((s)*64+0.5))
-  uint8_t             m_levelLambdaVal;                                                  // scale of the lambda in dependent quantization's luma level decisions (the trellis), as a fixed point value with
-                                                                                         // 6 fractional bits (1 ... 255, i.e. 0.016 ... 3.98; default 64, i.e. 1.0); below 1.0 small coefficients survive
-                                                                                         // more often (a smaller deadzone); no effect where DepQuant is off and on transform-skip blocks
-                                                                                         // for convenience use VVENC_SET_LEVEL_LAMBDA, e.g. VVENC_SET_LEVEL_LAMBDA(0.5)
-#define VVENC_SET_PSYRDOQ_STRENGTH(s) ((uint8_t)((s)*64+0.5))
-  uint8_t             m_psyRdoqStrengthVal;                                              // psy-rdoq: keeps film grain in the luma quantization of I slices by crediting each coded level with the source energy
-                                                                                         // it keeps, as a multiplier with 6 fractional bits (0 ... 255, i.e. 0 ... 3.98; default 0: off; 1.0 is the grain tune's
-                                                                                         // strength); no effect where DepQuant is off and on transform-skip blocks
-                                                                                         // for convenience use VVENC_SET_PSYRDOQ_STRENGTH, e.g. VVENC_SET_PSYRDOQ_STRENGTH(1.0)
-  int8_t              m_reservedInt8_3[1];                                               // with the fields above in place of a seventh reserved double: the same layout on every ABI
+  int8_t              m_reservedInt8_5[3];
+  double              m_reservedDouble[4];
 
   // internal state variables
   bool                m_configDone;                                                      // state variable, Private context used for internal data ( do not change )
@@ -891,6 +911,19 @@ VVENC_DECL int vvenc_init_default( vvenc_config *cfg, int width, int height, int
  \pre        vvenc_config_default() or vvenc_init_default() must be called first 
 */
 VVENC_DECL int vvenc_init_preset( vvenc_config *cfg, vvencPresetMode preset );
+
+/* vvenc_init_tune
+  This method sets the parameters of a psychovisual tune: the tune's options (AC bias, TX bias, ...) and the
+  encoder tools it needs (QPA off, BIM 1 with no CuTreePicStrength, no dependent quantization, RDOQ on every block,
+  no sign data hiding; grain: no MCTF, SAO, ALF and CCALF; film: MCTF on, no MCTF level tilt, SAO on).
+  Options set after it override the tune's values. A later vvenc_init_preset resets some of these tools: the apps
+  and vvenc_set_param( cfg, "preset", ... ) set them again for the tune in m_tune.
+ \param[in]  vvenc_config* pointer to vvenc_config struct that contains encoder parameters
+ \param[in]  tune enum of the tune (VVENC_TUNE_NONE: the tune's options back to off; the tools stay as they are)
+ \retval     int if non-zero an error occurred (see ErrorCodes), otherwise VVENC_OK indicates success.
+ \pre        vvenc_config_default() or vvenc_init_default() must be called first
+*/
+VVENC_DECL int vvenc_init_tune( vvenc_config *cfg, vvencTuneMode tune );
 
 
 /* vvenc_set_logging_callback

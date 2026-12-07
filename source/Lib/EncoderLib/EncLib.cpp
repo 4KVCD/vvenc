@@ -57,6 +57,7 @@ POSSIBILITY OF SUCH DAMAGE.
 #include "PreProcess.h"
 #include "CuTree.h"
 #include "EncGOP.h"
+#include "EncSlice.h"
 #include "CommonLib/x86/CommonDefX86.h"
 
 //! \ingroup EncoderLib
@@ -249,7 +250,10 @@ void EncLib::initPass( int pass, const char* statsFName )
   // pre processing
   m_preProcess = new PreProcess( msg );
   m_preProcess->initStage( m_encCfg, 1, -m_encCfg.m_leadFrames, true, true, false );
-  m_preProcess->init( m_encCfg, m_rateCtrl->rcIsFinalPass, m_threadPool );
+  // the final pass of a two-pass encode codes the GOP structure of the first pass's scene cuts (adaptive intra refresh)
+  const bool               replayCuts = m_rateCtrl->rcIsFinalPass && m_encCfg.m_RCNumPasses > 1;
+  const std::map<int, int> cuts       = replayCuts ? m_rateCtrl->getFirstPassSceneCuts() : std::map<int, int>();
+  m_preProcess->init( m_encCfg, m_rateCtrl->rcIsFinalPass, m_threadPool, replayCuts ? &cuts : nullptr );
   m_encStages.push_back( m_preProcess );
   m_maxNumPicShared += 1 + m_preProcess->lookahead();   // the pictures held ahead of the GOP structure
 
@@ -261,6 +265,11 @@ void EncLib::initPass( int pass, const char* statsFName )
     const int minQueueSize = m_encCfg.m_vvencMCTF.MCTFFutureReference ? ( leadFrames + 1 + VVENC_MCTF_RANGE ) : ( leadFrames + 1 );
     m_MCTF->initStage( m_encCfg, minQueueSize, -leadFrames, true, true, false );
     m_MCTF->init( m_encCfg, m_rateCtrl->rcIsFinalPass, m_threadPool );
+    if( m_encCfg.m_psyTune.tfStrength >= 0 )
+    {
+      // Essential's temporal filter reads the configured quantizer, the leaf QP here (as the tune's TPL)
+      m_MCTF->setTfLeafQp( EncSlice::getTuneLeafQP( m_encCfg, m_encCfg.m_QP, 6 * ( m_encCfg.m_internalBitDepth[ CH_L ] - 8 ) ) );
+    }
     m_encStages.push_back( m_MCTF );
     m_maxNumPicShared += minQueueSize - leadFrames;
   }
@@ -412,12 +421,13 @@ void EncLib::xDecideVeryLowQP()
 
     // Strengths still at what config derived from its guess of the QP, which at high targets is far too low: nothing would be
     // filtered, so nothing kept. Strengths the user chose differ from these and stay. Config runs twice, so it can't tell them apart.
+    // MCTF's strengths come from the configured QP, as in config (no CuTreePicStrength offset)
     vvencMCTF fromGuess = cfg.m_vvencMCTF;
-    initMCTFStrengths( fromGuess, cfg.m_GOPSize, m_orgCfg.m_QP, cfg.m_QPFractionVal, true );
+    initMCTFStrengths( fromGuess, cfg.m_GOPSize, m_orgCfg.m_configuredQP, cfg.m_QPFractionVal, true );
     const bool strengthsDerived = fromGuess.numFrames == cfg.m_vvencMCTF.numFrames && std::equal( fromGuess.MCTFStrengths, fromGuess.MCTFStrengths + fromGuess.numFrames, cfg.m_vvencMCTF.MCTFStrengths );
     if( veryLowQP && strengthsDerived )
     {
-      initMCTFStrengths( cfg.m_vvencMCTF, cfg.m_GOPSize, cfg.m_QP, cfg.m_QPFractionVal, true );
+      initMCTFStrengths( cfg.m_vvencMCTF, cfg.m_GOPSize, cfg.m_configuredQP, cfg.m_QPFractionVal, true );
     }
   }
 }
@@ -463,11 +473,18 @@ void EncLib::xInitRCCfg()
   // preserve some settings
   m_firstPassCfg.m_intraQPOffset   = m_encCfg.m_intraQPOffset;
   m_firstPassCfg.m_GOPQPA          = m_encCfg.m_GOPQPA;
-  if( m_firstPassCfg.m_usePerceptQPA && ( m_firstPassCfg.m_QP <= MAX_QP_PERCEPT_QPA || m_firstPassCfg.m_framesToBeEncoded == 1 ) )
+  if( m_firstPassCfg.m_usePerceptQPA && ( m_firstPassCfg.m_configuredQP <= MAX_QP_PERCEPT_QPA || m_firstPassCfg.m_framesToBeEncoded == 1 ) )
   {
     m_firstPassCfg.m_CTUSize       = m_encCfg.m_CTUSize;
   }
   m_firstPassCfg.m_vvencMCTF.MCTF  = m_encCfg.m_vvencMCTF.MCTF;
+  // a tune with two-pass rate control: the first pass keeps the tune's sign data hiding (it would re-decide levels
+  // after the tune's quantizer) and SAO setting, so its rates are those of the final pass's quantizer and filters
+  if( m_encCfg.m_tune != VVENC_TUNE_NONE && m_encCfg.m_RCNumPasses == 2 )
+  {
+    m_firstPassCfg.m_SignDataHidingEnabled = m_encCfg.m_SignDataHidingEnabled;
+    m_firstPassCfg.m_bUseSAO               = m_encCfg.m_bUseSAO;
+  }
   // the first pass measures the rates with the final pass's block importance mapping; the firstpass preset also
   // leaves the CU-tree block size of the final pass
   m_firstPassCfg.m_blockImportanceMapping = m_encCfg.m_blockImportanceMapping;

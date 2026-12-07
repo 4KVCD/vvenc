@@ -211,7 +211,7 @@ struct BlkUniMvInfoBuffer
 };
 
 class EncPicture;
-class EncModeCtrl;
+class CacheBlkInfoCtrl;
 class EncCu;
 
 struct AffineMVInfo
@@ -571,7 +571,7 @@ private:
 class InterSearch : public InterPrediction, AffineGradientSearch
 {
 private:
-  EncModeCtrl*      m_modeCtrl;
+  CacheBlkInfoCtrl* m_blkInfoCache;
 
   PelStorage        m_tmpPredStorage[NUM_REF_PIC_LIST_01];
   PelStorage        m_symStartPredB;   // luma only: the SMVD start search's list-B prediction kept for the next list-A candidate
@@ -625,11 +625,6 @@ protected:
   uint8_t           m_sbtRdoOrder[NUMBER_SBT_MODE];       // order of SBT mode in RDO
   uint64_t          m_tuResiBits[MAX_NUM_TBLOCKS];        // residual bits per component of the CU's single TU
   bool              m_tuResiBitsValid = false;
-  // psy-rd of the CU's luma prediction over its whole area, as the TU search measured it (encodeResAndCalcRdInterCU)
-  Distortion        m_psyPredDistCU;
-  bool              m_psyPredDistCUKnown = false;
-  // psy-rd's sum over the blocks of that prediction where the caller measured it already (-1: not), see setPsyPredDiff
-  int64_t           m_psyPredDiffGiven = -1;
   Ctx               m_tuLumaCtx;                          // what luma's coefficients of that TU left in the coefficient contexts
   Ctx               m_tuChromaCtx;                        // what chroma's left there
   bool              m_skipSbtAll;                         // to skip all SBT modes for the current PU
@@ -661,20 +656,18 @@ public:
   InterSearch();
   virtual ~InterSearch();
 
-  void init                         ( const VVEncCfg& encCfg, TrQuant* pTrQuant, RdCost* pRdCost, EncModeCtrl* pModeCtrl, CodingStructure **pSaveCS );
+  void init                         ( const VVEncCfg& encCfg, TrQuant* pTrQuant, RdCost* pRdCost, CacheBlkInfoCtrl* pBlkInfoCache, CodingStructure **pSaveCS );
   void setCtuEncRsrc                ( CABACWriter* cabacEstimator, CtxCache* ctxCache, ReuseUniMv* pReuseUniMv, BlkUniMvInfoBuffer* pBlkUniMvInfoBuffer, AffineProfList* pAffineProfList, IbcBvCand* pCachedBvs );
 
   void destroy                      ();
 
   /// encoder estimation - inter prediction (non-skip)
-  bool predInterSearch              ( CodingUnit& cu, Partitioner& partitioner, double& bestCostInter);
+  // bestCU: the best CU of the CU level so far, or null
+  bool predInterSearch              ( CodingUnit& cu, Partitioner& partitioner, double& bestCostInter, const CodingUnit* bestCU );
 
   /// set ME search range
   // bestCost: the cost to beat. A candidate at or above it needs no contexts left behind.
   void encodeResAndCalcRdInterCU    ( CodingStructure &cs, Partitioner &partitioner, const bool skipResidual, const double bestCost = MAX_DOUBLE );
-  // psy-rd: the sum over the blocks (RdCost::getPsyDiff) of the CU's luma prediction over its whole area, as the caller
-  // measured it (the merge ranking), for the next encodeResAndCalcRdInterCU only; -1: not known
-  void setPsyPredDiff               ( int64_t psyPredDiff ) { m_psyPredDiffGiven = psyPredDiff; }
 
   void setSearchRange               ( const Slice* slice, const VVEncCfg& encCfg );
 
@@ -877,6 +870,10 @@ private:
   bool        xEstimateAffineAMVP     ( CodingUnit& cu, AffineAMVPInfo& affineAMVPInfo, CPelUnitBuf& origBuf, RefPicList refPicList, int iRefIdx, Mv acMvPred[3], Distortion& distBiP);
 
   Distortion  xGetAffineTemplateCost  ( CodingUnit& cu, CPelUnitBuf& origBuf, PelUnitBuf& predBuf, Mv acMvCand[3], int iMVPIdx, int iMVPNum, RefPicList refPicList, int iRefIdx);
+  int         xAffinePredSettings     ( const CodingUnit& cu ) const;
+#if DEBUG_EXTRA_CHECKS
+  void        xCheckAffineDist        ( CodingUnit& cu, const Picture* refPic, const Mv* mv, RefPicList refPicList, const CPelBuf& target, Distortion dist );
+#endif
   void        xCopyAffineAMVPInfo     ( AffineAMVPInfo& src, AffineAMVPInfo& dst );
   void        xCheckBestAffineMVP     ( CodingUnit& cu, AffineAMVPInfo &affineAMVPInfo, RefPicList refPicList, Mv acMv[3], Mv acMvPred[3], int& riMVPIdx, uint32_t& ruiBits, Distortion& ruiCost );
   uint32_t    xCalcAffineMVBits       ( CodingUnit& cu, Mv mvCand[3], Mv mvPred[3]);
@@ -885,7 +882,6 @@ private:
   CPelBuf     xSymPred                ( const CodingUnit& cu, RefPicList refList, const MvField& mvField, PelUnitBuf& predStorage );
   CPelBuf     xSymHighFreq            ( const CodingUnit& cu, CPelUnitBuf& origBuf, const CPelBuf& predBufA );
   Distortion  xSymHadCost             ( const CodingUnit& cu, const CPelBuf& highFreqA, const CPelBuf& predBufB, RefPicList eTarRefPicList );
-  CPelBuf     xPredSymLuma            ( const CodingUnit& cu, const Picture* refPic, const Mv& mv, PelUnitBuf& predBuf );
   CPelBuf     xPredLumaReadOnly       ( const CodingUnit& cu, const Picture* refPic, const Mv& mv, PelUnitBuf& predBuf );
   Distortion  xSymRefineMvSearch      ( CodingUnit& cu, CPelUnitBuf& origBuf, Mv& rcMvCurPred, Mv& rcMvTarPred, RefPicList refPicList,
                                         MvField& rCurMvField, MvField& rTarMvField, Distortion uiMinCost, int searchPattern, int nSearchStepShift, uint32_t uiMaxSearchRounds, int BcwIdx );
@@ -904,7 +900,7 @@ private:
 
   void xEncodeInterResidualQT         ( CodingStructure &cs, Partitioner &partitioner, const ComponentID compID );
   void xEstimateInterResidualQT       ( CodingStructure &cs, Partitioner &partitioner, const Ctx& ctxStart, Distortion *puiZeroDist = NULL );
-  Distortion xGetPsyOfPrediction      ( const CodingStructure &cs, const CompArea &area );
+  Distortion xPsyTuneDistOfReco           ( const CodingStructure &cs, const CodingUnit &cu, const ComponentID compID, Distortion sse ) const;
   uint64_t xGetSymbolFracBitsInter    ( CodingStructure &cs, Partitioner &partitioner );
   void  xSetIntraSearchRangeIBC       ( CodingUnit& pu, int iRoiWidth, int iRoiHeight, Mv& rcMvSrchRngLT, Mv& rcMvSrchRngRB);
   void  xIBCEstimation                ( CodingUnit& cu, PelUnitBuf& origBuf, Mv* pcMvPred, Mv& rcMv, Distortion& ruiCost );

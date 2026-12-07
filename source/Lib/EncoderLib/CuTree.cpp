@@ -49,7 +49,35 @@ POSSIBILITY OF SUCH DAMAGE.
     arXiv:2108.11586, 2021 (https://arxiv.org/abs/2108.11586). The equation numbers in the comments refer to it.
 */
 
+// Portions of this file are ported from SVT-AV1-HDR (https://github.com/juliobbv-p/SVT-AV1-HDR, as carried in
+// https://github.com/Uranite/svt-av1-tritium at 6ae295f8) and SVT-AV1-Essential
+// (https://github.com/nekotrix/SVT-AV1-Essential at 9f7ebdc); the comments name the source file and lines of each
+// part. The notices of those files:
+//   rc_crf_cqp.c: Copyright(c) 2026 Meta Platforms, Inc. and affiliates.
+//   src_ops_process.c: Copyright(c) 2019 Intel Corporation
+// subject to the terms of the BSD 2 Clause License and the Alliance for Open Media Patent License 1.0
+// (https://www.aomedia.org/license/software-license, https://www.aomedia.org/license/patent-license):
+//   Redistribution and use in source and binary forms, with or without modification, are permitted provided that the
+//   following conditions are met:
+//   1. Redistributions of source code must retain the above copyright notice, this list of conditions and the
+//      following disclaimer.
+//   2. Redistributions in binary form must reproduce the above copyright notice, this list of conditions and the
+//      following disclaimer in the documentation and/or other materials provided with the distribution.
+//   THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES,
+//   INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+//   DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+//   SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+//   SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY,
+//   WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE
+//   USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+//   rc_process.c: Copyright(c) 2019 Intel Corporation; Copyright (c) 2016, Alliance for Open Media. All rights reserved
+//   initial_rc_process.c: Copyright(c) 2019 Intel Corporation
+// subject to the terms of the BSD 3-Clause Clear License (https://www.aomedia.org/license; the conditions and
+// disclaimer of this file's licence above) and the Alliance for Open Media Patent License 1.0
+// (https://www.aomedia.org/license/patent-license).
+
 #include "CuTree.h"
+#include "GOPCfg.h"
 #include "EncSlice.h"
 #include "RateCtrl.h"
 #include "CommonLib/Picture.h"
@@ -77,14 +105,6 @@ static constexpr int LOWRES_PAD   = 32;
 // Cap of log2( 1 + alpha ) for CuTreePicStrength's picture offsets, i.e. at most -8 * strength QP. The key pictures
 // that most of the look-ahead copies from reach about 7.
 static constexpr double MAX_LOG2_PIC_DEP = 8.0;
-// With FlatInterQP, CuTreePicStrength only lowers the flat QP of pictures whose log2( 1 + alpha ) exceeds this dead
-// zone, by strength * ( log2( 1 + alpha ) - dead zone ). Film grain's key pictures reach 1.0 to 3.6 (nocturne, gangster,
-// wrath, crowd_run at the grain tune's rates; wrath's I picture up to 4.3 at low rates) and gain nothing from a finer QP:
-// they would pulse against the flat inter pictures; clean or static content reaches 4.2 to 5.5 (detective_conan,
-// big_buck_bunny, baseball, old_town). At strength 2 (preset fast, equal size against the flat QPs): detective_conan
-// +1.1 dB luma PSNR at an equal picture-to-picture swing, big_buck_bunny +0.3 dB; 10 of the 15 test clips keep the flat
-// QPs. A dead zone of 3 gains more on clean content but pulses (baseball: twice the swing).
-static constexpr double FLAT_PIC_DEAD_ZONE = 4.0;
 // CuTreePicStrength's noise floor: a picture MCTF does not filter is coded no finer than where the quantiser step is
 // this many sigmas of the noise MCTF removes from the temporal-layer-2 pictures (the RMS of the filter's change, not the
 // true noise; it grows with the filter strength). Below it the bits of grainy pictures explode for little gain: the
@@ -169,14 +189,31 @@ void tplPredBlockCore( const Pel* src, ptrdiff_t srcStride, int fx, int fy, Pel*
 template void tplPredBlockCore<8> ( const Pel* src, ptrdiff_t srcStride, int fx, int fy, Pel* dst );
 template void tplPredBlockCore<16>( const Pel* src, ptrdiff_t srcStride, int fx, int fy, Pel* dst );
 
-void tplDownsampleRowCore( const Pel* src, ptrdiff_t srcStride, Pel* dst, int dstWidth )
+template<int BPU>
+void tplUnitSumsCore( const double* propDist, const double* propRate, const float* distRec, ptrdiff_t stride,
+                      int numUnits, double* propDistSum, double* propRateSum, double* distSum )
 {
-  const Pel* below = src + srcStride;
-  for( int x = 0; x < dstWidth; x++ )
+  for( int u = 0; u < numUnits; u++ )
   {
-    dst[x] = Pel( ( src[2 * x] + src[2 * x + 1] + below[2 * x] + below[2 * x + 1] + 2 ) >> 2 );
+    double sumPropDist = 0.0, sumPropRate = 0.0, sumDist = 0.0;
+    for( int y = 0; y < BPU; y++ )
+    {
+      for( int x = 0; x < BPU; x++ )
+      {
+        const ptrdiff_t idx = y * stride + u * BPU + x;
+        sumPropDist += propDist[idx];
+        sumPropRate += propRate[idx];
+        sumDist     += distRec[idx];
+      }
+    }
+    propDistSum[u] = sumPropDist;
+    propRateSum[u] = sumPropRate;
+    distSum[u]     = sumDist;
   }
 }
+
+template void tplUnitSumsCore<2>( const double*, const double*, const float*, ptrdiff_t, int, double*, double*, double* );
+template void tplUnitSumsCore<4>( const double*, const double*, const float*, ptrdiff_t, int, double*, double*, double* );
 
 // Whether the ( n + 1 )^2 reference samples of an n x n block at integer position ( x0, y0 ) lie inside the padded
 // reference.
@@ -429,7 +466,7 @@ CuTree::CuTree()
   : m_codeBlock    { tplCodeBlockCore<8>, tplCodeBlockCore<16> }
   , m_predBlock    { tplPredBlockCore<8>, tplPredBlockCore<16> }
   , m_predError    { nullptr, nullptr }
-  , m_downsampleRow( tplDownsampleRowCore )
+  , m_unitSums     { tplUnitSumsCore<4>, tplUnitSumsCore<2> }
   , m_encCfg       ( nullptr )
   , m_rateCtrl     ( nullptr )
   , m_threadPool   ( nullptr )
@@ -487,7 +524,7 @@ void CuTree::init( const VVEncCfg& encCfg, const RateCtrl* rateCtrl, NoMallocThr
   m_blkWidth      = ( encCfg.m_PadSourceWidth  / 2 ) / m_blkSize;
   m_blkHeight     = ( encCfg.m_PadSourceHeight / 2 ) / m_blkSize;
   m_qpBDOffset    = 6 * ( encCfg.m_internalBitDepth[CH_L] - 8 );
-  m_motionSearch.init( encCfg, true, threadPool );
+  m_motionSearch.initSearch( encCfg, threadPool );
 #if defined( TARGET_SIMD_X86 ) && ENABLE_SIMD_OPT
   initCuTree_X86();
 #endif
@@ -591,10 +628,9 @@ void CuTree::xDownsample( const PelStorage& src, PelStorage& dst ) const
 
   xForEachRow( ( height + rowsPerTask - 1 ) / rowsPerTask, [&]( int task )
   {
-    for( int y = task * rowsPerTask; y < std::min( height, ( task + 1 ) * rowsPerTask ); y++ )
-    {
-      m_downsampleRow( in.buf + 2 * y * in.stride, in.stride, out.buf + y * out.stride, width );
-    }
+    const int y = task * rowsPerTask;
+    g_pelBufOP.downsample2x2( in.buf + 2 * y * in.stride, in.stride, out.buf + y * out.stride, out.stride, width,
+                              std::min( rowsPerTask, height - y ) );
   } );
   dst.extendBorderPel( LOWRES_PAD, LOWRES_PAD );
 }
@@ -607,8 +643,9 @@ void CuTree::initPicture( Picture* pic )
 
   // With CuTreePicStrength the analysis reads what the encoder codes: MCTF's filtered picture where MCTF filtered it.
   // On grain and sensor noise the originals make later pictures look poorly predicted from the key pictures, so the
-  // dependency of the keys, and with it their boost, came out too small.
-  const bool filtered = m_encCfg->m_cuTreePicScale > 0.0 && pic->getFilteredOrigBuffer().valid();
+  // dependency of the keys, and with it their boost, came out too small. SVT-AV1-HDR's TPL reads its
+  // temporally filtered pictures as well (src_ops_process.c 571, 597).
+  const bool filtered = ( m_encCfg->m_cuTreePicScale > 0.0 || m_encCfg->useTplQps() ) && pic->getFilteredOrigBuffer().valid();
   xDownsample( filtered ? pic->getFilteredOrigBuffer() : pic->getOrigBuffer(), frame->lowRes[0] );
   for( int level = 1; level < NUM_LEVELS; level++ )
   {
@@ -658,8 +695,7 @@ void CuTree::processPictures( const PicList& picList, AccessUnitList& auList, Pi
           } ), "CU-tree look-ahead capped at the intra period, but no intra picture in the window" );
 
   // Every picture is coded from reconstructed references, so the references go first: analyse in coding order.
-  const bool flush     = picList.back()->isFlush;
-  const int  windowEnd = batchEndPoc + m_lookAheadPics;
+  const bool flush = picList.back()->isFlush;
 
   // CuTreePicStrength with look-ahead rate control: the coding QP is a guess made before the first picture (on static
   // content 10 QP above the QPs then coded), and the picture offsets depend on the analysis QP, so the analysis follows
@@ -677,17 +713,7 @@ void CuTree::processPictures( const PicList& picList, AccessUnitList& auList, Pi
       xSetAnalysisQP( Clip3( 0, MAX_QP, baseQP + m_encCfg->m_QP - m_encCfg->m_configuredQP ) );
     }
   }
-  // Only the batch and the look-ahead after it are analysed, however many pictures are queued: at flush the queue can
-  // hold several GOPs when the stages before this one release pictures in a burst, and a GOP's propagation window
-  // must not depend on when its pictures arrived.
-  std::vector<Picture*> codingOrder;
-  for( auto pic : picList )
-  {
-    if( pic->poc <= windowEnd )
-    {
-      codingOrder.push_back( pic );
-    }
-  }
+  std::vector<Picture*> codingOrder( picList.begin(), picList.end() );
   std::sort( codingOrder.begin(), codingOrder.end(), []( const Picture* a, const Picture* b ) { return a->gopEntry->m_codingNum < b->gopEntry->m_codingNum; } );
   for( auto pic : codingOrder )
   {
@@ -763,7 +789,7 @@ void CuTree::processPictures( const PicList& picList, AccessUnitList& auList, Pi
   m_frames.erase( m_frames.begin(), eraseEnd );
 }
 
-// Marks the IRAP and IDR pictures as EncGOP::xGetNalUnitType will code them (see isCodedAsIdr). A start-of-intra
+// Marks the IRAP and IDR pictures as EncGOP::xGetNalUnitType will code them (GOPCfg::isCodedAsIdr). A start-of-intra
 // picture is an IRAP. Re-read on every call: at the end of the sequence fixStartOfLastGop can make a picture the start
 // of an intra period.
 void CuTree::xMarkRandomAccess( const PicList& picList )
@@ -779,27 +805,8 @@ void CuTree::xMarkRandomAccess( const PicList& picList )
   for( auto& entry : m_frames )
   {
     Frame& frame = *entry.second;
-    frame.isIdr  = isCodedAsIdr( frame.isIrap, frame.poc, cra, m_encCfg->m_poc0idr, idrAbove0 );
+    frame.isIdr  = GOPCfg::isCodedAsIdr( frame.isIrap, frame.poc, cra, m_encCfg->m_poc0idr, idrAbove0 );
   }
-}
-
-// Whether EncGOP::xGetNalUnitType codes a picture as an IDR. POC 0 with POC0IDR is one. Every other IRAP is one,
-// except under the refresh types CRA and CRA_CRE: there with POC0IDR none is, and without it only the first ones are
-// (the first intra picture is coded as an IDR, and the IRAPs after it until an IDR with a POC above 0 has been coded).
-// Call it in POC order (IRAP pictures are coded in POC order); idrAbove0 carries that state from one call to the next.
-bool CuTree::isCodedAsIdr( bool isIrap, int poc, bool cra, bool poc0idr, bool& idrAbove0 )
-{
-  bool idr = false;
-  if( poc0idr && poc == 0 )
-  {
-    idr = true;
-  }
-  else if( isIrap )
-  {
-    idr = cra ? ! poc0idr && ! idrAbove0 : true;
-  }
-  idrAbove0 = idrAbove0 || ( idr && poc > 0 );
-  return idr;
 }
 
 // The IDR and IRAP pictures that decide which references the picture can use (see refState).
@@ -835,8 +842,7 @@ void CuTree::xGetRefContext( const Frame& cur, bool flush, RefContext& ctx ) con
 // Slice::setDecodingRefreshMarking): a picture that does not exist (POC below 0, or past the end of the sequence) or is
 // coded after the picture is missing; an IDR removes every picture coded before it; and once a picture follows an IRAP
 // (CRA or IDR) in POC order, the pictures before that IRAP are removed too. refCodingNum is -1 for a picture no longer
-// cached. The encoder's quirk that after the first IDR the first CRA's leading pictures cannot use that IDR is not
-// followed. Long-term references and DRAP, which vvenc does not use, are not considered.
+// cached. Long-term references and DRAP, which vvenc does not use, are not considered.
 CuTree::RefState CuTree::refState( int refPoc, int refCodingNum, const RefContext& ctx )
 {
   if( refPoc < 0 )
@@ -1412,14 +1418,11 @@ void CuTree::xDistribute( Frame& ref, int bx, int by, const MotionVector& mv, do
 // of whole pictures in static content, which CU-tree's CTU offsets, relative to the picture's own mean dependency,
 // cannot do. Runs in coding order, so the references come first; MCTF has to have run, its offsets are read before
 // xSetQpOffsets replaces them.
-// With CuTreePicStrength the CU tree derives the picture offsets itself, see xSetQpOffsets.
+// With CuTreePicStrength the CU tree derives the picture offsets itself (xSetQpOffsets); these offsets are then only
+// part of the QP the picture would get without it (PicShared::m_picQpOffsetNoPicStrength), which bounds its chroma QP
+// (EncSlice::xInitSliceLambdaQP) and the rate cap's key-picture offset (EncGOP).
 void CuTree::xSetPicQpOffsets( const std::vector<Picture*>& codingOrder, int batchEndPoc )
 {
-  if( m_encCfg->m_cuTreePicScale > 0.0 )
-  {
-    return;
-  }
-
   for( auto pic : codingOrder )
   {
     Frame* frame = xFindFrame( pic->poc );
@@ -1469,16 +1472,21 @@ void CuTree::xSetQpOffsets( const Frame& frame, Picture* pic ) const
   picShared->m_picQpOffsetNoPicStrength = frame.picQpOffset;
   picShared->m_noiseFloorQp    = -1;
   picShared->m_noiseFloorRaise = 0;
+  if( m_encCfg->useTplQps() )
+  {
+    // the CTU offsets stay 0 (not empty: the picture has its QPs from this stage), SVT-AV1-HDR's rules set the QPs
+    xSetTplQps( frame, pic );
+    return;
+  }
   if( m_blkWidth == 0 || m_blkHeight == 0 || ! frame.analysed )
   {
     // picture smaller than one analysis block, or not analysed: with CuTreePicStrength, which codes from the coding QP
     // (EncSlice::xGetQPForPicture), code it at the QP cascade's QP for the configured QP (without MCTF's picture
-    // offset); with FlatInterQP the picture QP already is the flat level, so no offset
+    // offset)
     if( m_encCfg->m_cuTreePicScale > 0.0 )
     {
       const GOPEntry& gopEntry = *pic->gopEntry;
-      picShared->m_picAuxQpOffset = m_encCfg->m_flatInterQP ? 0
-        : EncSlice::getCascadeQP( *m_encCfg, gopEntry, gopEntry.m_sliceType == 'I', m_encCfg->m_configuredQP, m_qpBDOffset ) - m_encCfg->m_QP;
+      picShared->m_picAuxQpOffset = EncSlice::getCascadeQP( *m_encCfg, gopEntry, gopEntry.m_sliceType == 'I', m_encCfg->m_configuredQP, m_qpBDOffset ) - m_encCfg->m_QP;
     }
     return;
   }
@@ -1494,9 +1502,7 @@ void CuTree::xSetQpOffsets( const Frame& frame, Picture* pic ) const
   const double alphaPic = picDep / std::max( picDist, 1.0 );
   if( m_encCfg->m_cuTreePicScale > 0.0 )
   {
-    const double picDepLog2 = std::min( MAX_LOG2_PIC_DEP, std::log2( 1.0 + alphaPic ) );
-    const double deadZone   = m_encCfg->m_flatInterQP ? FLAT_PIC_DEAD_ZONE : 0.0;
-    const int    tplOffset  = int( std::lround( -m_encCfg->m_cuTreePicScale * std::max( 0.0, picDepLog2 - deadZone ) ) );
+    const int tplOffset = int( std::lround( -m_encCfg->m_cuTreePicScale * std::min( MAX_LOG2_PIC_DEP, std::log2( 1.0 + alphaPic ) ) ) );
     picShared->m_picAuxQpOffset = tplOffset;
     // only at a change of content: elsewhere the model's coarser I picture is right, as little of it carries over; and
     // not on the sequence's last picture, as nothing predicts from it later
@@ -1547,6 +1553,140 @@ void CuTree::xSetQpOffsets( const Frame& frame, Picture* pic ) const
   for( int& offset : picShared->m_ctuBimQpOffset ) offset -= mean;
   picShared->m_picAuxQpOffset += mean;
   picShared->m_picQpOffsetNoPicStrength += mean;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// TPL: the picture QP and the block QP offsets from the dependency ratio r0
+// (SVT-AV1-HDR rc_crf_cqp.c 194-361, rc_aq.c 479-603)
+// ---------------------------------------------------------------------------------------------------------------------
+
+// SVT-AV1-HDR's constant-quality mode gives the pictures nothing depends on the configured quantizer, and every picture
+//   qstep ratio = sqrt( r0 ) x weight x ( 1 + 0.125 x qp-scale-compress ),   not above the weight when compress > 0
+// of it (rc_crf_cqp.c 281-296), weight 0.75 for I pictures, 0.9 for the lowest temporal layer, 1 for the others
+// (rc_process.c 46). With all pictures in the TPL group r0 is used as measured, except that an I picture's is divided
+// by a factor of the number of temporal layers, 0.7 with six (svt_av1_tpl_hl_islice_div_factor, rc_process.c 43,
+// rc_crf_cqp.c 241). SVT-AV1-HDR takes the highest quantizer index whose step is not above the target, and never one
+// above the configured index (297-304): on VVC's coarser QP scale (a QP is 4 to 5 AV1 indices) the QP nearest the
+// target ratio, never above 0.
+// Not ported: the weight + 0.1 of a lowest-layer picture whose TPL group is cut short (286-289, the end of a sequence).
+static int tplPicQpOffset( double r0, bool intraPicture, int temporalId, int maxTemporalId, double qpCompressStrength )
+{
+  static const double     ISLICE_DIV_FACTOR[6] = { 1, 2, 2, 1, 1, 0.7 };   // by the highest temporal layer
+  static constexpr double R0_MIN               = 1e-6;                     // rc_process.c 222: R0_MIN_DIVISOR
+  r0 = std::max( R0_MIN, intraPicture ? r0 / ISLICE_DIV_FACTOR[std::min( 5, std::max( 0, maxTemporalId ) )] : r0 );
+
+  const double weight    = intraPicture ? 0.75 : temporalId == 0 ? 0.9 : 1.0;
+  double       stepRatio = std::sqrt( r0 ) * weight * ( 1.0 + 0.125 * qpCompressStrength );
+  if( qpCompressStrength > 0.0 )
+  {
+    stepRatio = std::min( weight, stepRatio );
+  }
+  return std::min( 0, int( std::floor( 6.0 * std::log2( stepRatio ) + 0.5 ) ) );
+}
+
+// SVT-AV1-HDR gives block QP offsets to the temporal layers 0-3 of six, 0-2 of five, 0-1 of four, else to the lowest
+// (initial_rc_process.c 745-761)
+static int tplMaxBlockQpLayer( int maxTemporalId )
+{
+  return std::max( 0, maxTemporalId - 2 );
+}
+
+// The tune's TPL: SVT-AV1-HDR's two uses of its TPL statistics, on this stage's dependency model.
+//
+// SVT-AV1-HDR (src_ops_process.c svt_aom_generate_r0beta) sums over the picture's blocks
+//   r0 = sum( recrf_dist ) / sum( recrf_dist + mc_dep_delta ),     mc_dep_delta = mc_dep_dist + lambda x mc_dep_rate,
+// the block's own coding distortion against what the later pictures owe it, and per 64x64 superblock the same ratio
+// rk, beta = r0 / rk. Here these are distRec and propDist + lambda x propRate: r0 = 1 / ( 1 + alpha_pic ) and
+// beta = ( 1 + alpha_block ) / ( 1 + alpha_pic ), xSetQpOffsets' quantities. From them
+//   - the picture QP (rc_crf_cqp.c 281-297; PsyTune.cpp tplPicQpOffset), in place of the QP cascade and of
+//     CuTreePicStrength;
+//   - the QP offset of each 64x64 block in the lower temporal layers (rc_aq.c 571-603, initial_rc_process.c 744-761),
+//     in place of the CTU offsets of CuTreeStrength. Only beta is stored: SVT-AV1-HDR derives the offset from the
+//     block's quantizer after the variance boost (EncSlice::xInitPsyTunePicture).
+// How this model differs from SVT-AV1-HDR's TPL: it runs on half-resolution luma in 8x8 or 16x16 blocks (SVT-AV1-HDR:
+// full resolution, 16x16 blocks, 32x32 for sources of 720 lines and more at its faster TPL levels); its costs are of a
+// Hadamard transform coded at the QP cascade's QPs (SVT-AV1-HDR: its 16x16 DCT at the configured quantizer); it looks
+// CuTreeLookAheadGOPs GOPs ahead (SVT-AV1-HDR: the picture's GOP and the next one); it propagates with the lambda of
+// the pictures nothing depends on (SVT-AV1-HDR: with the picture's own).
+void CuTree::xSetTplQps( const Frame& frame, Picture* pic ) const
+{
+  PicShared* picShared = pic->m_picShared;
+  picShared->m_picAuxQpOffset           = 0;
+  picShared->m_picQpOffsetNoPicStrength = 0;
+  picShared->m_tplAnalysed           = false;
+  picShared->m_tplBetas.clear();
+  if( m_blkWidth == 0 || m_blkHeight == 0 || ! frame.analysed )
+  {
+    return;   // the picture is coded at the QP cascade's QP
+  }
+
+  const auto blockDep = [&]( int idx ) { return frame.propDist[idx] + m_lambdaLeaf * frame.propRate[idx]; };
+  double picDep = 0.0, picDist = 0.0;
+  for( int idx = 0; idx < m_blkWidth * m_blkHeight; idx++ )
+  {
+    picDep  += blockDep( idx );
+    picDist += frame.distRec[idx];
+  }
+  const double alphaPic   = picDep / std::max( picDist, 1.0 );
+  const int    temporalId = pic->gopEntry->m_temporalId;
+  picShared->m_tplAnalysed = true;
+  picShared->m_picAuxQpOffset = tplPicQpOffset( 1.0 / ( 1.0 + alphaPic ), frame.isIntra, temporalId, m_encCfg->m_maxTLayer, m_encCfg->m_psyTune.qpCompress );
+
+  if( temporalId > tplMaxBlockQpLayer( m_encCfg->m_maxTLayer ) )
+  {
+    return;
+  }
+  // an analysis block covers 2 x m_blkSize samples of the picture
+  const int unitSize     = 1 << TUNE_QP_UNIT_LOG2;
+  const int blksPerUnit  = unitSize / ( 2 * m_blkSize );
+  static_assert( ( 1 << TUNE_QP_UNIT_LOG2 ) / ( 2 * tplBlkSide( TPL_BLK_8 ) ) == 4 &&
+                 ( 1 << TUNE_QP_UNIT_LOG2 ) / ( 2 * tplBlkSide( TPL_BLK_16 ) ) == 2, "m_unitSums' units" );
+  const int unitsPerRow  = ( m_encCfg->m_PadSourceWidth  + unitSize - 1 ) / unitSize;
+  const int unitsPerCol  = ( m_encCfg->m_PadSourceHeight + unitSize - 1 ) / unitSize;
+  // the units whose blocks all lie inside the analysed area, from the left; the rest are summed below
+  const int fullUnitsPerRow = std::min( unitsPerRow, m_blkWidth / blksPerUnit );
+  std::vector<double> unitPropDist( unitsPerRow ), unitPropRate( unitsPerRow ), unitDist( unitsPerRow );
+  picShared->m_tplUnitsPerRow = unitsPerRow;
+  picShared->m_tplBetas.assign( size_t( unitsPerRow ) * unitsPerCol, 1.f );
+  for( int unitY = 0; unitY < unitsPerCol; unitY++ )
+  {
+    // units at the right and bottom edge may lie beyond the last full analysis block
+    const int by0 = std::min( unitY * blksPerUnit, m_blkHeight - 1 );
+    const int by1 = std::max( by0 + 1, std::min( ( unitY + 1 ) * blksPerUnit, m_blkHeight ) );
+    int unitX = 0;
+    if( by1 - by0 == blksPerUnit )
+    {
+      const size_t row = size_t( by0 ) * m_blkWidth;
+      m_unitSums[m_blkSizeIdx]( &frame.propDist[row], &frame.propRate[row], &frame.distRec[row], m_blkWidth,
+                                fullUnitsPerRow, unitPropDist.data(), unitPropRate.data(), unitDist.data() );
+      unitX = fullUnitsPerRow;
+    }
+    for( ; unitX < unitsPerRow; unitX++ )
+    {
+      const int bx0 = std::min( unitX * blksPerUnit, m_blkWidth - 1 );
+      const int bx1 = std::max( bx0 + 1, std::min( ( unitX + 1 ) * blksPerUnit, m_blkWidth ) );
+      double sumPropDist = 0.0, sumPropRate = 0.0, sumDist = 0.0;
+      for( int by = by0; by < by1; by++ )
+      {
+        for( int bx = bx0; bx < bx1; bx++ )
+        {
+          const int idx = by * m_blkWidth + bx;
+          sumPropDist += frame.propDist[idx];
+          sumPropRate += frame.propRate[idx];
+          sumDist     += frame.distRec[idx];
+        }
+      }
+      unitPropDist[unitX] = sumPropDist;
+      unitPropRate[unitX] = sumPropRate;
+      unitDist[unitX]     = sumDist;
+    }
+    for( unitX = 0; unitX < unitsPerRow; unitX++ )
+    {
+      const double unitDep   = unitPropDist[unitX] + m_lambdaLeaf * unitPropRate[unitX];
+      const double alphaUnit = unitDep / std::max( unitDist[unitX], 1.0 );
+      picShared->m_tplBetas[size_t( unitY ) * unitsPerRow + unitX] = float( ( 1.0 + alphaUnit ) / ( 1.0 + alphaPic ) );
+    }
+  }
 }
 
 } // namespace vvenc

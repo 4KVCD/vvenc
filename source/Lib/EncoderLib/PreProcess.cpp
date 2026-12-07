@@ -48,7 +48,6 @@ POSSIBILITY OF SUCH DAMAGE.
 
 #include "PreProcess.h"
 #include "BitAllocation.h"
-#include "CommonLib/RdCost.h"
 
 //! \ingroup EncoderLib
 //! \{
@@ -66,7 +65,6 @@ PreProcess::PreProcess( MsgLog& _m )
   , m_doVisAct   ( false )
   , m_doVisActQpa( false )
   , m_cappedCQF  ( false )
-  , m_fitsLostGrain( false )
 {
 }
 
@@ -76,7 +74,7 @@ PreProcess::~PreProcess()
 }
 
 
-void PreProcess::init( const VVEncCfg& encCfg, bool isFinalPass, NoMallocThreadPool* threadPool )
+void PreProcess::init( const VVEncCfg& encCfg, bool isFinalPass, NoMallocThreadPool* threadPool, const std::map<int, int>* firstPassCuts )
 {
   m_gopCfg.initGopList( encCfg.m_DecodingRefreshType, encCfg.m_poc0idr, encCfg.m_IntraPeriod, encCfg.m_GOPSize, encCfg.m_leadFrames, encCfg.m_picReordering, encCfg.m_GOPList, encCfg.m_vvencMCTF, encCfg.m_FirstPassMode, encCfg.m_minIntraDist, encCfg.m_fgaMaxTempDepth );
   CHECK( m_gopCfg.getMaxTLayer() != encCfg.m_maxTLayer, "max temporal layer of gop configuration does not match pre-configured value" );
@@ -97,17 +95,22 @@ void PreProcess::init( const VVEncCfg& encCfg, bool isFinalPass, NoMallocThreadP
                          || (m_encCfg->m_LookAhead && m_encCfg->m_RCTargetBitrate > 0)
                          || (m_encCfg->m_RCNumPasses > 1 && (!isFinalPass));
   m_doVisActQpa        = m_encCfg->m_usePerceptQPA;
-  m_lookahead          = m_encCfg->m_adaptiveIntra == 1 ? m_encCfg->m_GOPSize + 1 : 0;   // mode 2 keeps the GOP structure: no look-ahead, no cuts
+  m_replayCuts         = m_encCfg->m_adaptiveIntra == 1 && firstPassCuts != nullptr;
+  m_firstPassCuts      = m_replayCuts ? *firstPassCuts : std::map<int, int>();
+  m_nextReplayCut      = m_firstPassCuts.begin();
+  // mode 2 keeps the GOP structure: no look-ahead, no cuts; a replay knows its cuts in advance
+  m_lookahead          = m_encCfg->m_adaptiveIntra == 1 && ! m_replayCuts ? m_encCfg->m_GOPSize + 1 : 0;
   m_lastSeenPoc        = std::numeric_limits<int>::min();
+  m_shotStarts.clear();
+  m_lowRes.clear();
   if( m_encCfg->m_adaptiveIntra > 0 )
   {
     // the cost tests' motion search with one setting (the search pattern of MCTFSpeed 4, as in presets fast and faster
     // and in every first pass), so that both passes of a two-pass encode and every preset decide alike
     m_motionSearchCfg = encCfg;
     m_motionSearchCfg.m_vvencMCTF.MCTFSpeed = 4;
-    m_motionSearch.init( m_motionSearchCfg, true, threadPool );
+    m_motionSearch.initSearch( m_motionSearchCfg, threadPool );
   }
-  m_fitsLostGrain      = m_encCfg->m_fga >= 2 && m_encCfg->m_fg.m_fgcSEIEnabled && !m_encCfg->m_fg.m_fgcSEIPerPictureSEI;
 }
 
 
@@ -123,6 +126,10 @@ void PreProcess::processPictures( const PicList& picList, AccessUnitList& auList
   {
     Picture* newest = picList.back();
     m_lastSeenPoc   = newest->poc;
+    if( m_replayCuts && m_firstPassCuts.count( newest->poc ) )
+    {
+      newest->m_picShared->sceneCutStart() = true;   // as the first pass's detector marked it
+    }
     if( ( m_encCfg->m_fga || m_lookahead > 0 ) && ! newest->m_picShared->isLeadTrail() )
     {
       xDetectSceneCut( newest, picList );
@@ -145,8 +152,22 @@ void PreProcess::processPictures( const PicList& picList, AccessUnitList& auList
       m_predCosts.erase( m_predCosts.begin(), m_predCosts.lower_bound( { pic->poc, std::numeric_limits<int>::min() } ) );
       m_dcIntraCosts.erase( m_dcIntraCosts.begin(), m_dcIntraCosts.lower_bound( pic->poc ) );
     }
+    if( ! m_lowRes.empty() )
+    {
+      // the low-resolution planes of pictures that have left the list
+      int oldestPoc = pic->poc;
+      for( auto p : picList )
+      {
+        oldestPoc = std::min( oldestPoc, p->poc );
+      }
+      m_lowRes.erase( m_lowRes.begin(), m_lowRes.lower_bound( oldestPoc ) );
+    }
 
     // set gop entry
+    if( m_replayCuts )
+    {
+      xReplayCuts( pic->poc );
+    }
     m_gopCfg.getNextGopEntry( pic->m_picShared->m_gopEntry );
     CHECK( pic->m_picShared->m_gopEntry.m_POC != pic->poc, "invalid state" );
 
@@ -160,11 +181,6 @@ void PreProcess::processPictures( const PicList& picList, AccessUnitList& auList
 
       // detect scc
       xDetectScc( pic );
-
-      if( m_encCfg->m_psyRdStrengthVal > 0 )
-      {
-        xGetPsyStableShare( pic, picList );
-      }
 
       // slice type adaptation
       if( m_doSTA && pic->gopEntry->m_temporalId == 0 )
@@ -214,9 +230,9 @@ void PreProcess::processPictures( const PicList& picList, AccessUnitList& auList
     // cleanup when flush is set and all pics are done
     for( auto pic : picList )
     {
-      pic->m_picShared->freeLowRes();
       freeList.push_back( pic );
     }
+    m_lowRes.clear();
   }
 }
 
@@ -236,8 +252,8 @@ void PreProcess::xFreeUnused( Picture* pic, const PicList& picList, PicList& don
     if( tp->poc > pic->poc ) continue;   // still waiting for its GOP entry (adaptive intra refresh look-ahead)
     bool keepPic = false;
 
-    // keep previous frames for visual activity, and for the lost-grain fit, which reads the same ones
-    keepPic  |= ( m_doVisAct || m_cappedCQF || m_encCfg->m_GOPQPA || m_fitsLostGrain ) && idx < NUM_QPA_PREV_FRAMES;
+    // keep previous frames for visual activity
+    keepPic  |= ( m_doVisAct || m_cappedCQF || m_encCfg->m_GOPQPA ) && idx < NUM_QPA_PREV_FRAMES;
     // keep previous (first) tl0 pic for sta
     keepPic  |= ! foundTl0 && ( tp->gopEntry->m_temporalId == 0 || m_doTempDown );
     foundTl0 |=                 tp->gopEntry->m_temporalId == 0;  // update found tl0
@@ -246,7 +262,6 @@ void PreProcess::xFreeUnused( Picture* pic, const PicList& picList, PicList& don
 
     if( ! keepPic )
     {
-      tp->m_picShared->freeLowRes();
       freeList.push_back( tp );
     }
     idx++;
@@ -342,9 +357,8 @@ void PreProcess::xLinkPrevQpaBufs( Picture* pic, const PicList& picList ) const
 {
   PicShared* picShared = pic->m_picShared;
 
-  // find max previous pictures; the film grain SEI's fit to the lost grain reads them too
-  // (EncGOP::xStoreLostGrainSpectra), also without QPA
-  if( m_doVisAct || m_fitsLostGrain )
+  // find max previous pictures
+  if( m_doVisAct )
   {
     const Picture* prevPics[ NUM_QPA_PREV_FRAMES ];
     xGetPrevPics( pic, picList, prevPics );
@@ -606,7 +620,63 @@ void PreProcess::xAdaptiveIntraCut( const Picture* pic, const PicList& picList, 
   if( histCut || costCut )
   {
     m_fgaPrevShared->sceneCutStart() = true;
-    m_gopCfg.addCut( m_fgaPrevPoc, pays );
+    if( ! xCutReturnsToShot( cutPic, picList ) )
+    {
+      m_gopCfg.addCut( m_fgaPrevPoc, pays );
+    }
+    m_shotStarts.push_back( m_fgaPrevPoc );
+  }
+}
+
+// A cut back to a shot seen less than a GOP ago (shot / reverse shot, an insert) starts no new scene when the cut
+// picture predicts well from the last picture before the shot that was cut in: the excursion's own cuts then take no I
+// picture either (it would be wasted on a shot left again within a GOP) and the cut back shapes no GOP. It stays a
+// scene cut for the slice type adaptation. Only the newest few cuts are tried, newest first. A return is not taken
+// across a periodic refresh (it re-anchors the prediction anyway), nor when a periodic refresh waits for one of the
+// cuts in between (that I picture comes instead of the refresh, so dropping it saves nothing), nor when the current GOP
+// was already sized to end at one of them (the pictures after that GOP start cannot reach the shot before it). Returns
+// whether the cut returns to such a shot.
+bool PreProcess::xCutReturnsToShot( const Picture* cutPic, const PicList& picList )
+{
+  static constexpr int MAX_RETURN_TESTS = 4;   // bounds the motion searches per cut
+  const int cutPoc = m_fgaPrevPoc;
+  while( ! m_shotStarts.empty() && m_shotStarts.front() < cutPoc - m_encCfg->m_GOPSize )
+  {
+    m_shotStarts.pop_front();
+  }
+  if( ! cutPic )
+  {
+    return false;
+  }
+  int tests = 0;
+  for( auto shotStart = m_shotStarts.rbegin(); shotStart != m_shotStarts.rend() && tests < MAX_RETURN_TESTS; shotStart++, tests++ )
+  {
+    if( ! m_gopCfg.cutsRevocable( *shotStart, cutPoc ) )
+    {
+      break;   // an excursion from an older shot holds the same pictures: not tried
+    }
+    const Picture* lastBefore = xFindPoc( picList, *shotStart - 1 );
+    if( lastBefore && ! xIntraPays( cutPic, lastBefore ) )
+    {
+      m_gopCfg.revokeCuts( *shotStart, cutPoc );
+      return true;
+    }
+  }
+  return false;
+}
+
+// The final pass of a two-pass encode hands the GOP structure each of the first pass's cuts when the first pass's
+// detector had it: once the picture after the cut had arrived, which the look-ahead keeps GOPSize + 1 pictures ahead of
+// the next GOP entry. Each cut comes with its final outcome (with or without an I picture; a returning shot's cuts
+// were revoked or never added), so both passes take the same GOP decisions.
+void PreProcess::xReplayCuts( int nextPoc )
+{
+  for( ; m_nextReplayCut != m_firstPassCuts.end() && m_nextReplayCut->first <= nextPoc + m_encCfg->m_GOPSize; m_nextReplayCut++ )
+  {
+    if( m_nextReplayCut->second >= 2 )   // 1: a scene starts there, but no GOP
+    {
+      m_gopCfg.addCut( m_nextReplayCut->first, m_nextReplayCut->second == 3 );
+    }
   }
 }
 
@@ -614,39 +684,28 @@ void PreProcess::xAdaptiveIntraCut( const Picture* pic, const PicList& picList, 
 // Adaptive intra refresh: does an I picture pay?
 // ====================================================================================================================
 
-static constexpr int    LOOKAHEAD_PAD     = 32;    // border of the low-resolution pictures, the motion search reads into it
+static constexpr int    LOOKAHEAD_PAD     = 32;    // how far the motion search may reach into the planes' border
 static constexpr int    LOOKAHEAD_BLK     = 16;    // motion search block at quarter resolution (64x64 at full)
 
-// Halves the luma resolution into dst, allocated when it has no buffer or one of another size (the half resolution
-// stage buffer is kept from picture to picture, a picture's low-resolution planes are freed with it).
-static void downsampleLuma( const CPelBuf& in, PelStorage& dst )
-{
-  // (a destroyed storage has no buffers; its Y() would still show the freed plane)
-  if( dst.bufs.empty() || dst.Y().buf == nullptr || dst.Y().width != (int)in.width / 2 || dst.Y().height != (int)in.height / 2 )
-  {
-    dst.destroy();
-    dst.create( CHROMA_400, Area( 0, 0, in.width / 2, in.height / 2 ), 0, LOOKAHEAD_PAD );
-  }
-  const PelBuf out = dst.Y();
-  g_pelBufOP.downsample2x2( in.buf, in.stride, out.buf, out.stride, out.width, out.height );
-  dst.extendBorderPel( LOOKAHEAD_PAD, LOOKAHEAD_PAD );
-}
-
 // Quarter, eighth and sixteenth resolution luma of a picture the cost tests use, made on first use (the half
-// resolution step is only a stage); they are freed with the picture (xFreeUnused).
-void PreProcess::xMakeLowRes( const Picture* pic )
+// resolution step is only a stage); freed once the picture has left the list (processPictures).
+std::array<PelStorage, 3>& PreProcess::xLowRes( const Picture* pic )
 {
-  if( pic->m_picShared->hasLowRes() )
+  auto it = m_lowRes.find( pic->poc );
+  if( it != m_lowRes.end() )
   {
-    return;
+    return it->second;
   }
-  downsampleLuma( pic->getOrigBuf( COMP_Y ), m_halfRes );
-  downsampleLuma( m_halfRes.Y(), pic->m_picShared->lowRes( 0 ) );
-  downsampleLuma( pic->m_picShared->lowRes( 0 ).Y(), pic->m_picShared->lowRes( 1 ) );
-  downsampleLuma( pic->m_picShared->lowRes( 1 ).Y(), pic->m_picShared->lowRes( 2 ) );
+  std::array<PelStorage, 3>& planes = m_lowRes[ pic->poc ];
+  PelStorage halfRes;
+  m_motionSearch.subsampleLuma( pic->getOrigBuffer(), halfRes );
+  m_motionSearch.subsampleLuma( halfRes,   planes[ 0 ] );
+  m_motionSearch.subsampleLuma( planes[ 0 ], planes[ 1 ] );
+  m_motionSearch.subsampleLuma( planes[ 1 ], planes[ 2 ] );
+  return planes;
 }
 
-// How well ref predicts cur: the summed squared error of the MCTF's integer motion search, started at a sixteenth of
+// How well ref predicts cur: the summed squared error of MCTF's integer motion search, started at a sixteenth of
 // the resolution (its range of 8 there covers 128 samples of motion) and refined at an eighth and a quarter. Kept by
 // (POC, reference POC).
 double PreProcess::xPredCost( const Picture* cur, const Picture* ref )
@@ -657,22 +716,20 @@ double PreProcess::xPredCost( const Picture* cur, const Picture* ref )
   {
     return it->second;
   }
-  xMakeLowRes( cur );
-  xMakeLowRes( ref );
-  PicShared* c = cur->m_picShared;
-  PicShared* r = ref->m_picShared;
+  const std::array<PelStorage, 3>& c = xLowRes( cur );
+  const std::array<PelStorage, 3>& r = xLowRes( ref );
   Array2D<MotionVector> mvs[ 3 ];
   for( int level = 2; level >= 0; level-- )
   {
-    const CPelBuf y = c->lowRes( level ).Y();
+    const CPelBuf y = c[ level ].Y();
     mvs[ level ].allocate( y.width / LOOKAHEAD_BLK + 1, y.height / LOOKAHEAD_BLK + 1 );
     if( level == 2 )
     {
-      m_motionSearch.motionEstimationLuma( mvs[ level ], c->lowRes( level ), r->lowRes( level ), LOOKAHEAD_PAD, LOOKAHEAD_BLK );
+      m_motionSearch.motionEstimationLuma( mvs[ level ], c[ level ], r[ level ], LOOKAHEAD_PAD, LOOKAHEAD_BLK );
     }
     else
     {
-      m_motionSearch.motionEstimationLuma( mvs[ level ], c->lowRes( level ), r->lowRes( level ), LOOKAHEAD_PAD, LOOKAHEAD_BLK, &mvs[ level + 1 ], 2 );
+      m_motionSearch.motionEstimationLuma( mvs[ level ], c[ level ], r[ level ], LOOKAHEAD_PAD, LOOKAHEAD_BLK, &mvs[ level + 1 ], 2 );
     }
   }
   double cost = 0.0;
@@ -691,9 +748,9 @@ double PreProcess::xPredCost( const Picture* cur, const Picture* ref )
   return cost;
 }
 
-// DC-intra estimate of a picture: the summed squared error of the quarter-resolution blocks against their mean, over
-// the same blocks the motion search scores (16x16, at the right and bottom edges the remaining multiple of 8), so the
-// two are in the same units. Kept by POC.
+// DC-intra estimate of a picture: the summed squared error of the quarter-resolution blocks against their mean
+// (MotionSearch::m_calcVar, as MCTF's block variance), over the same blocks the motion search scores (16x16, at the
+// right and bottom edges the remaining multiple of 8), so the two are in the same units. Kept by POC.
 double PreProcess::xDcIntraCost( const Picture* pic )
 {
   auto it = m_dcIntraCosts.find( pic->poc );
@@ -701,8 +758,7 @@ double PreProcess::xDcIntraCost( const Picture* pic )
   {
     return it->second;
   }
-  xMakeLowRes( pic );
-  const CPelBuf y = pic->m_picShared->lowRes( 0 ).Y();
+  const CPelBuf y = xLowRes( pic )[ 0 ].Y();
   double cost = 0.0;
   for( int by = 0; by + 8 <= (int) y.height; by += LOOKAHEAD_BLK )
   {
@@ -710,17 +766,7 @@ double PreProcess::xDcIntraCost( const Picture* pic )
     for( int bx = 0; bx + 8 <= (int) y.width; bx += LOOKAHEAD_BLK )
     {
       const int w = std::min<int>( LOOKAHEAD_BLK, y.width - bx ) & ~7;
-      int64_t sum = 0, sq = 0;
-      for( int j = 0; j < h; j++ )
-      {
-        const Pel* row = y.buf + ( by + j ) * y.stride + bx;
-        for( int i = 0; i < w; i++ )
-        {
-          sum += row[ i ];
-          sq  += row[ i ] * row[ i ];
-        }
-      }
-      cost += double( sq ) - double( sum ) * double( sum ) / ( w * h );
+      cost += m_motionSearch.m_calcVar( y.bufAt( bx, by ), y.stride, w, h );
     }
   }
   m_dcIntraCosts[ pic->poc ] = cost;
@@ -765,58 +811,6 @@ void PreProcess::xDisableTempDown( Picture* pic, const PicList& picList, const i
 #pragma GCC diagnostic ignored "-Wstrict-overflow"
 #endif
 
-
-// psy-rd's lost-grain term must act on grain only. Grain changes from picture to picture also where nothing moves;
-// the fine band of animation, graphics and repeated pictures does not. Over a grid of 8x8 luma blocks whose fine band is
-// not empty, a block is stable when the band of its difference to a neighbouring source picture is under half its own
-// band. The share of stable blocks, the larger of the shares against the previous and the next picture (a scene's first
-// picture differs from the previous one whatever the content), goes with the picture (Picture::psyStableShare;
-// RdCost::buildPsyOrgEnergies turns it into the term's weight). The next picture usually arrives after this one was
-// processed, so each picture also raises the share of the picture before it, which the encoder reads later (the
-// tune's look-ahead keeps it back for a GOP). No neighbour at all: 0.
-static float psyStableShare( const CPelBuf& cur, const CPelBuf& ref, int shift )
-{
-  const int     step    = 32;                          // one 8x8 block per 32x32 samples
-  const int64_t minBand = int64_t( 2 * 8 ) << shift;   // band energy 2 in the units of RdCost's tables: not an empty block
-  int numBlocks = 0, numStable = 0;
-  Pel diff[64];
-  for( int y = 0; y + 8 <= int( cur.height ); y += step )
-    for( int x = 0; x + 8 <= int( cur.width ); x += step )
-    {
-      const Pel*    a    = cur.bufAt( x, y );
-      const Pel*    b    = ref.bufAt( x, y );
-      const int64_t band = RdCost::xPsyBandL1( a, cur.stride, 8 );
-      if( band < minBand )
-      {
-        continue;
-      }
-      for( int j = 0; j < 8; j++ )
-        for( int i = 0; i < 8; i++ )
-          diff[j * 8 + i] = Pel( a[j * cur.stride + i] - b[j * ref.stride + i] );
-      numBlocks++;
-      numStable += 2 * RdCost::xPsyBandL1( diff, 8, 8 ) < band;
-    }
-  return numBlocks ? float( numStable ) / float( numBlocks ) : 0.f;
-}
-
-void PreProcess::xGetPsyStableShare( Picture* pic, const PicList& picList ) const
-{
-  const int shift = m_encCfg->m_internalBitDepth[CH_L] - 8;
-  float     share = 0.f;
-  for( const Picture* p : picList )
-  {
-    if( p->poc == pic->poc - 1 || p->poc == pic->poc + 1 )
-    {
-      share = std::max( share, psyStableShare( pic->getOrigBuf( COMP_Y ), p->getOrigBuf( COMP_Y ), shift ) );
-    }
-    if( p->poc == pic->poc - 1 )
-    {
-      float& before = p->m_picShared->m_psyStableShare;
-      before = std::max( before, psyStableShare( p->getOrigBuf( COMP_Y ), pic->getOrigBuf( COMP_Y ), shift ) );
-    }
-  }
-  pic->m_picShared->m_psyStableShare = std::max( pic->m_picShared->m_psyStableShare, share );
-}
 
 void PreProcess::xDetectScc( Picture* pic ) const
 {

@@ -343,6 +343,27 @@ VVENC_DECL void vvenc_vvencMCTF_default(vvencMCTF *vvencMCTF )
   memset( vvencMCTF->MCTFStrengths, 0, sizeof( vvencMCTF->MCTFStrengths ) );
 }
 
+// The options of the psychovisual tunes at their values without a tune
+static void setTuneOptionsOff( vvenc_config *c )
+{
+  c->m_tune                       = VVENC_TUNE_NONE;
+  c->m_acBiasVal                  = 0;
+  c->m_txBias                     = 0;
+  c->m_sharpTx                    = 0;
+  c->m_varianceBoostStrength      = 0;
+  c->m_varianceOctile             = 5;
+  c->m_varianceBoostCurve         = -1;
+  c->m_qpScaleCompressStrengthVal = 0;
+  c->m_noiseNormStrength          = 0;
+  c->m_sharpness                  = 0;
+  c->m_luminanceQpBias            = 0;
+  c->m_qmMin                      = 15;
+  c->m_qmMax                      = 15;
+  c->m_chromaQmMin                = 15;
+  c->m_chromaQmMax                = 15;
+  c->m_tfStrength                 = -1;
+}
+
 VVENC_DECL void vvenc_config_default(vvenc_config *c )
 {
   int i = 0;
@@ -710,18 +731,11 @@ VVENC_DECL void vvenc_config_default(vvenc_config *c )
   c->m_fgaMaxTempDepth                         = 0;
   c->m_fgaStrengthVal                          = VVENC_SET_FGA_STRENGTH(1.0);
 
-  c->m_cuTreeLookAheadGOPs = -1;
-  c->m_psyRdStrengthVal                        = 0;
-  c->m_psyRdoqStrengthVal                      = 0;
-  c->m_flatInterQP                             = 0;
-
-  c->m_ccalfOnly                               = 0;
-  c->m_levelLambdaVal                          = VVENC_SET_LEVEL_LAMBDA(1.0);
-
-  memset( c->m_reservedInt8_5, 0, sizeof(c->m_reservedInt8_5) );
   c->m_sbbSkipThrVal                           = VVENC_SET_SBB_SKIP_THR(1.0);
+  setTuneOptionsOff( c );
+  c->m_cuTreeLookAheadGOPs = -1;
+  memset( c->m_reservedInt8_5, 0, sizeof(c->m_reservedInt8_5) );
   memset( c->m_reservedDouble, 0, sizeof(c->m_reservedDouble) );
-  memset( c->m_reservedInt8_3, 0, sizeof(c->m_reservedInt8_3) );
 
   // init default preset
   vvenc_init_preset( c, vvencPresetMode::VVENC_MEDIUM );
@@ -885,10 +899,6 @@ VVENC_DECL bool vvenc_init_config_parameter( vvenc_config *c )
 
   vvenc_confirmParameter( c, c->m_RCTargetBitrate == VVENC_RC_OFF && ( c->m_QP < 0 || c->m_QP > vvenc::MAX_QP ), "QP exceeds supported range (0 to 63)" );
   vvenc_confirmParameter( c, c->m_QPFractionVal > 0 && c->m_QP >= vvenc::MAX_QP, "Fractional QP exceeds supported range (0 to 63)" );
-  vvenc_confirmParameter( c, c->m_flatInterQP < 0 || c->m_flatInterQP > 1, "FlatInterQP must be 0 or 1" );
-  vvenc_confirmParameter( c, c->m_flatInterQP && c->m_usePerceptQPA, "FlatInterQP needs QPA off (--qpa 0): QPA sets its own QP per temporal layer" );
-  vvenc_confirmParameter( c, c->m_ccalfOnly < 0 || c->m_ccalfOnly > 1, "CCALFOnly must be 0 or 1" );
-  vvenc_confirmParameter( c, c->m_levelLambdaVal == 0, "LevelLambda must be above 0 (up to 3.98)" );
 
   vvenc_confirmParameter( c, c->m_RCTargetBitrate != VVENC_RC_OFF && ( c->m_RCTargetBitrate < 0 || c->m_RCTargetBitrate > 800000000 ),  "TargetBitrate must be between 0 and 800000000" );
   vvenc_confirmParameter( c, c->m_RCTargetBitrate != VVENC_RC_OFF && (int64_t) c->m_RCMaxBitrate * 2 < (int64_t) c->m_RCTargetBitrate * 3, "MaxBitrate must be at least 1.5*TargetBitrate" );
@@ -1191,7 +1201,9 @@ VVENC_DECL bool vvenc_init_config_parameter( vvenc_config *c )
 
   if( c->m_lumaLevelToDeltaQPEnabled == -1 )
   {
-    if( ( c->m_HdrMode == VVENC_HDR_PQ || c->m_HdrMode == VVENC_HDR_PQ_BT2020 ) && !c->m_usePerceptQPA )
+    // the tunes and the variance boost set their own block QPs
+    if( ( c->m_HdrMode == VVENC_HDR_PQ || c->m_HdrMode == VVENC_HDR_PQ_BT2020 ) && !c->m_usePerceptQPA
+        && c->m_tune == VVENC_TUNE_NONE && c->m_varianceBoostStrength == 0 )
     {
       c->m_lumaLevelToDeltaQPEnabled = 1;
     }
@@ -1310,7 +1322,7 @@ VVENC_DECL bool vvenc_init_config_parameter( vvenc_config *c )
     {
       if (c->m_internalBitDepth[ch]>10)
       {
-        c->m_log2SaoOffsetScale[ch]=uint32_t(vvenc::Clip3<int>(0, c->m_internalBitDepth[ch]-10, int(c->m_internalBitDepth[ch]-10 + 0.165*vvenc::getCodingQp( *c ) - 3.22 + 0.5) ) );
+        c->m_log2SaoOffsetScale[ch]=uint32_t(vvenc::Clip3<int>(0, c->m_internalBitDepth[ch]-10, int(c->m_internalBitDepth[ch]-10 + 0.165*c->m_QP - 3.22 + 0.5) ) );
       }
       else
       {
@@ -1527,6 +1539,11 @@ VVENC_DECL bool vvenc_init_config_parameter( vvenc_config *c )
   vvenc_confirmParameter( c, c->m_minIntraDist > c->m_IntraPeriod && c->m_sliceTypeAdapt > 0, "STA: Minimal intra distance can not be larger than intra period" );
   vvenc_confirmParameter( c, c->m_SegmentMode != VVENC_SEG_OFF && c->m_RCTargetBitrate > 0,   "Segment concatenation not available, when rate control is enabled" );
   vvenc_confirmParameter( c, c->m_SegmentMode != VVENC_SEG_OFF && !c->m_RCTargetBitrate && c->m_RCMaxBitrate != INT32_MAX, "Segment concatenation not available, when capped CQF is enabled" );
+  if( c->m_SegmentMode != VVENC_SEG_OFF && c->m_adaptiveIntra == 1 )
+  {
+    // segmenting tools that expect refreshes on the fixed intra period grid find them moved to the cuts
+    msg.log( VVENC_WARNING, "Configuration warning: adaptive intra refresh mode 1 moves I pictures to scene cuts, up to IntraPeriod + GOPSize - 1 pictures apart, off the fixed intra period grid\n\n" );
+  }
 
   // set number of lead / trail frames in segment mode
   const int keyFrameDist = c->m_IntraPeriod < 1                      ? c->m_GOPSize     : std::min( c->m_GOPSize, c->m_IntraPeriod );
@@ -1602,7 +1619,7 @@ VVENC_DECL bool vvenc_init_config_parameter( vvenc_config *c )
 
   if ( c->m_vvencMCTF.MCTF && c->m_vvencMCTF.numFrames == 0 && c->m_vvencMCTF.numStrength == 0 )
   {
-    vvenc::initMCTFStrengths( c->m_vvencMCTF, c->m_GOPSize, vvenc::getCodingQp( *c ), c->m_QPFractionVal, c->m_RCTargetBitrate > 0 );
+    vvenc::initMCTFStrengths( c->m_vvencMCTF, c->m_GOPSize, c->m_QP, c->m_QPFractionVal, c->m_RCTargetBitrate > 0 );
   }
 
   if( c->m_cuTreeBlockSize == -1 )
@@ -1632,7 +1649,7 @@ VVENC_DECL bool vvenc_init_config_parameter( vvenc_config *c )
     }
   }
   if ( c->m_usePerceptQPATempFiltISlice == 2
-      && ( vvenc::getCodingQp( *c ) <= 27 || vvenc::getCodingQp( *c ) > vvenc::MAX_QP_INIT_QPA || c->m_GOPSize <= 8 || c->m_IntraPeriod < 2 * c->m_GOPSize ) )
+      && ( c->m_QP <= 27 || c->m_QP > vvenc::MAX_QP_INIT_QPA || c->m_GOPSize <= 8 || c->m_IntraPeriod < 2 * c->m_GOPSize ) )
   {
     c->m_usePerceptQPATempFiltISlice = 1; // disable temporal pumping reduction aspect
   }
@@ -1650,7 +1667,7 @@ VVENC_DECL bool vvenc_init_config_parameter( vvenc_config *c )
   {
     c->m_cuQpDeltaSubdiv = 0;
     if ( c->m_usePerceptQPA
-        && vvenc::getCodingQp( *c ) <= vvenc::MAX_QP_INIT_QPA
+        && c->m_QP <= vvenc::MAX_QP_INIT_QPA
         && ( c->m_CTUSize == 128 || ( c->m_CTUSize == 64 && std::min( c->m_SourceWidth, c->m_SourceHeight ) < 720 ) )
         && std::min( c->m_SourceWidth, c->m_SourceHeight ) <= 1280 )
     {
@@ -1685,7 +1702,7 @@ VVENC_DECL bool vvenc_init_config_parameter( vvenc_config *c )
     }
     if( c->m_maxDeltaQP == -2 )
     {
-      c->m_maxDeltaQP = 15 - (vvenc::getCodingQp( *c ) >> 2);
+      c->m_maxDeltaQP = 15 - (c->m_QP >> 2);
     }
   }
 
@@ -1943,16 +1960,6 @@ VVENC_DECL bool vvenc_init_config_parameter( vvenc_config *c )
 
       c->m_alfSpeed = 0;
     }
-  }
-
-  vvenc_confirmParameter( c, c->m_ccalfOnly && !( c->m_alf && c->m_ccalf ), "CCALFOnly needs ALF and CCALF on (or set CCALFOnly 0)" );
-  if( c->m_ccalfOnly && c->m_internChromaFormat == VVENC_CHROMA_400 )
-  {
-    // like the other chroma tools, CCALF is off without chroma; ALF is on only for CCALF, so no ALF filter is left
-    msg.log( VVENC_WARNING, "Configuration warning: CCALFOnly without chroma (4:0:0), disabling ALF\n\n" );
-    c->m_alf       = false;
-    c->m_ccalf     = false;
-    c->m_ccalfOnly = 0;
   }
 
   // GOP parallel processing with IFP stays off by default. Without IFP, read two GOPs ahead
@@ -2262,6 +2269,36 @@ static bool checkCfgParameter( vvenc_config *c )
   vvenc_confirmParameter(c, c->m_cuTreeLookAheadGOPs < 1 || c->m_cuTreeLookAheadGOPs > 4,                        "CuTreeLookAheadGOPs must be 1 to 4 or -1 (automatic)" );
   vvenc_confirmParameter(c, c->m_usePerceptQPA && (c->m_maxDeltaQP < 0 || c->m_maxDeltaQP > vvenc::MAX_QP),             "MaxDeltaQP must be in range of 0 - 63" );
   vvenc_confirmParameter(c, c->m_usePerceptQPA && c->m_lumaLevelToDeltaQPEnabled == 1,                                  "LumaLevelToDeltaQPMode cannot be enabled when PerceptQPA is on" );
+
+  // the psychovisual tunes and their options
+  const bool tune = c->m_tune != VVENC_TUNE_NONE;
+  vvenc_confirmParameter(c, c->m_tune < VVENC_TUNE_NONE || c->m_tune > VVENC_TUNE_FILM,                                 "Tune must be none (0), grain (1) or film (2)" );
+  vvenc_confirmParameter(c, c->m_acBiasVal > VVENC_SET_AC_BIAS( 8.0 ),                                                  "AcBias must be in the range 0 to 8.0" );
+  vvenc_confirmParameter(c, c->m_txBias < 0 || c->m_txBias > 3,                                                         "TxBias must be in the range 0 to 3" );
+  vvenc_confirmParameter(c, c->m_sharpTx < 0 || c->m_sharpTx > 1,                                                       "SharpTX must be 0 (off) or 1 (on)" );
+  vvenc_confirmParameter(c, c->m_varianceBoostStrength < 0 || c->m_varianceBoostStrength > 4,                           "VarianceBoostStrength must be in the range 0 to 4" );
+  vvenc_confirmParameter(c, c->m_varianceOctile < 1 || c->m_varianceOctile > 8,                                         "VarianceOctile must be in the range 1 to 8" );
+  vvenc_confirmParameter(c, c->m_varianceBoostCurve != -1 && c->m_varianceBoostCurve != 0 && c->m_varianceBoostCurve != 3, "VarianceBoostCurve must be -1 (auto), 0 or 3" );
+  vvenc_confirmParameter(c, c->m_qpScaleCompressStrengthVal > VVENC_SET_QP_SCALE_COMPRESS_STRENGTH( 8.0 ),             "QpScaleCompressStrength must be in the range 0 to 8.0" );
+  vvenc_confirmParameter(c, c->m_noiseNormStrength < 0 || c->m_noiseNormStrength > 4,                                   "NoiseNormStrength must be in the range 0 to 4" );
+  vvenc_confirmParameter(c, c->m_sharpness < 0 || c->m_sharpness > 7,                                                   "Sharpness must be in the range 0 to 7" );
+  vvenc_confirmParameter(c, c->m_luminanceQpBias < 0 || c->m_luminanceQpBias > 100,                                     "LuminanceQpBias must be in the range 0 to 100" );
+  vvenc_confirmParameter(c, c->m_qmMin < 0 || c->m_qmMax > 15 || c->m_qmMin > c->m_qmMax,                               "MinQmLevel and MaxQmLevel must be in the range 0 to 15, MinQmLevel not above MaxQmLevel" );
+  vvenc_confirmParameter(c, c->m_chromaQmMin < 0 || c->m_chromaQmMax > 15 || c->m_chromaQmMin > c->m_chromaQmMax,       "MinChromaQmLevel and MaxChromaQmLevel must be in the range 0 to 15, MinChromaQmLevel not above MaxChromaQmLevel" );
+  vvenc_confirmParameter(c, c->m_tfStrength < -1 || c->m_tfStrength > 4,                                                "TFStrength must be -1 (MCTF's own strengths) or in the range 0 to 4" );
+  vvenc_confirmParameter(c, ( tune || c->m_varianceBoostStrength > 0 ) && c->m_usePerceptQPA,                           "PerceptQPA cannot be enabled with a tune or VarianceBoostStrength" );
+  vvenc_confirmParameter(c, ( tune || c->m_varianceBoostStrength > 0 ) && c->m_lumaLevelToDeltaQPEnabled == 1,          "LumaLevelToDeltaQPMode cannot be enabled with a tune or VarianceBoostStrength" );
+  vvenc_confirmParameter(c, tune && ( c->m_blockImportanceMapping != 1 || c->m_cuTreePicStrength > 0 ),                 "Tune grain / film needs the CU tree (BIM 1) without CuTreePicStrength" );
+  vvenc_confirmParameter(c, tune && ( c->m_IntraPeriod == 1 || ! c->m_picReordering ),                                  "Tune grain / film needs random access (picture reordering, not all intra)" );
+  vvenc_confirmParameter(c, tune && c->m_RCTargetBitrate > 0 && c->m_RCNumPasses != 2,                                  "Tune grain / film needs constant QP or two-pass rate control" );
+  vvenc_confirmParameter(c, tune && ( c->m_costMode == VVENC_COST_SEQUENCE_LEVEL_LOSSLESS || c->m_costMode == VVENC_COST_LOSSLESS_CODING ), "Tune grain / film cannot be used with lossless coding" );
+  vvenc_confirmParameter(c, ( tune || c->m_acBiasVal > 0 ) && c->m_internalBitDepth[0] != 10,                           "Tune grain / film and AcBias need an internal bit depth of 10" );
+  vvenc_confirmParameter(c, ! tune && c->m_varianceBoostStrength > 0 && c->m_blockImportanceMapping != 0,               "VarianceBoostStrength without a tune needs BIM 0" );
+  vvenc_confirmParameter(c, ! tune && c->m_qpScaleCompressStrengthVal > 0,                                              "QpScaleCompressStrength needs a tune (grain, film)" );
+  vvenc_confirmParameter(c, ( c->m_sharpTx > 0 || c->m_noiseNormStrength > 0 ) && c->m_DepQuantEnabled,                "SharpTX and NoiseNormStrength cannot be used with DepQuant" );
+  vvenc_confirmParameter(c, c->m_tune == VVENC_TUNE_FILM && ! c->m_vvencMCTF.MCTF,                                      "Tune film needs MCTF" );
+  vvenc_confirmParameter(c, c->m_tune == VVENC_TUNE_FILM && c->m_bLoopFilterDisable,                                    "Tune film needs the deblocking filter" );
+  vvenc_confirmParameter(c, c->m_tfStrength >= 0 && ! c->m_vvencMCTF.MCTF,                                              "TFStrength needs MCTF" );
 
   vvenc_confirmParameter(c, c->m_MinQT[0] < 1<<vvenc::MIN_CU_LOG2,                                                      "Minimum QT size should be larger than or equal to 4");
   vvenc_confirmParameter(c, c->m_MinQT[1] < 1<<vvenc::MIN_CU_LOG2,                                                      "Minimum QT size should be larger than or equal to 4");
@@ -3323,6 +3360,80 @@ VVENC_DECL int vvenc_init_preset( vvenc_config *c, vvencPresetMode preset )
   return 0;
 }
 
+VVENC_DECL int vvenc_init_tune( vvenc_config *c, vvencTuneMode tune )
+{
+  if( tune != VVENC_TUNE_NONE && tune != VVENC_TUNE_GRAIN && tune != VVENC_TUNE_FILM )
+  {
+    return -1;
+  }
+  setTuneOptionsOff( c );
+  if( tune == VVENC_TUNE_NONE )
+  {
+    return 0;
+  }
+  c->m_tune = (int8_t)tune;
+
+  // The tunes' quantizer tools (sharp TX, light chroma RDOQ, noise normalization) are defined on a quantizer that
+  // decides every coefficient on its own: no dependent quantization, and RDOQ in its classic form on every transform
+  // block (RDOQ 2 and SelectiveRDOQ are fast versions that skip blocks; sign data hiding changes levels after RDOQ).
+  // Their TPL (aq-mode 2) runs on the CU tree's dependency model; its QP rules replace the CU tree's picture QP offsets
+  // (CuTreePicStrength), and its block QPs and the variance boost replace QPA.
+  c->m_usePerceptQPA          = false;
+  c->m_DepQuantEnabled        = false;
+  c->m_RDOQ                   = 1;
+  c->m_useSelectiveRDOQ       = 0;
+  c->m_SignDataHidingEnabled  = false;
+  c->m_blockImportanceMapping = 1;
+  c->m_cuTreePicStrength      = 0;
+
+  // both: tx_bias as SVT-AV1's code runs it, at level 2 (grain: not tune 6's 1, enc_handle.c 5404 in SVT-AV1-HDR's
+  // Tritium tree: level 1's deep-layer intra, small-intra and bi-prediction factors made the background stutter at low
+  // rates, in Tritium's own --tune 6 too; level 2 was chosen by eye); sharp_tx 1 with the light chroma RDOQ, which is
+  // tied to the tune (Tritium enc_settings.c 1447, 1449; always on in Essential, full_loop.c 2021-2033)
+  c->m_txBias                     = 2;
+  c->m_sharpTx                    = 1;
+  c->m_varianceBoostStrength      = 2;                                          // Tritium enc_settings.c 1412; Essential enc_handle.c 5305-5307
+  c->m_qpScaleCompressStrengthVal = VVENC_SET_QP_SCALE_COMPRESS_STRENGTH( 1.0 ); // Tritium enc_settings.c 1422; Essential enc_settings.c 1267
+  c->m_noiseNormStrength          = 1;                                          // Tritium enc_settings.c 1443; Essential enc_settings.c 1264
+  c->m_sharpness                  = 1;                                          // Tritium enc_settings.c 1418; Essential enc_settings.c 1264
+  c->m_qmMin                      = 4;                                          // min/max_qm_level, min/max_chroma_qm_level:
+  c->m_qmMax                      = 15;                                         // Tritium enc_settings.c 1394-1397; preset 2's
+  c->m_chromaQmMin                = 8;                                          // minima in Essential
+  c->m_chromaQmMax                = 15;
+
+  if( tune == VVENC_TUNE_GRAIN )
+  {
+    // SVT-AV1-HDR --tune 6 (film grain) on the defaults of its Tritium tree (Source/Lib/Globals)
+    c->m_acBiasVal       = VVENC_SET_AC_BIAS( 4.0 );   // ac_bias (enc_handle.c 5403)
+    c->m_varianceOctile  = 5;                          // variance_octile (enc_settings.c 1413)
+    c->m_luminanceQpBias = 0;                          // luminance_qp_bias (enc_settings.c 1416)
+    // tune 6 turns off the temporal filter, CDEF and loop restoration (enc_handle.c 5399-5401): MCTF's filtering, and
+    // the in-loop filters after deblocking
+    c->m_vvencMCTF.MCTF  = 0;
+    c->m_bUseSAO         = false;
+    c->m_alf             = false;
+    c->m_ccalf           = false;
+  }
+  else
+  {
+    // SVT-AV1-Essential --distortion-bias-preset 2 (Source/Lib/Globals enc_handle.c 5212-5230 and
+    // the defaults of enc_settings.c)
+    c->m_acBiasVal       = VVENC_SET_AC_BIAS( 2.0 );   // ac_bias 2 (enc_handle.c 5212-5230)
+    c->m_varianceOctile  = 4;                          // variance_octile (enc_settings.c 1260)
+    c->m_luminanceQpBias = 10;                         // luminance_qp_bias (enc_settings.c 1263)
+    c->m_tfStrength      = 0;                          // tf_strength 0 with tune 0's picture set and decay (enc_handle.c 3444-3496)
+    // the film tune keeps its temporal filter (without MCTF's level tilt, a raise of VVenC's own) and CDEF, whose place
+    // SAO takes; loop restoration is off on noisy pictures only, so ALF and CCALF stay as they are
+    if( c->m_vvencMCTF.MCTF == 0 )
+    {
+      c->m_vvencMCTF.MCTF = 2;
+    }
+    c->m_vvencMCTF.MCTFLevelTilt = 0;
+    c->m_bUseSAO                 = true;
+  }
+  return 0;
+}
+
 VVENC_DECL const char* vvenc_get_config_as_string( vvenc_config *c, vvencMsgLevel eMsgLevel )
 {
   std::stringstream css;
@@ -3531,11 +3642,30 @@ VVENC_DECL const char* vvenc_get_config_as_string( vvenc_config *c, vvencMsgLeve
       if( c->m_cuTreePicStrength > 0 && c->m_RCTargetBitrate == 0 ) css << ", coded at QP " << vvenc::getCodingQp( *c );
       css << ") ";
     }
-    css << "PsyRD:" << c->m_psyRdStrengthVal / 64.0 << " ";
-    css << "PsyRDOQ:" << c->m_psyRdoqStrengthVal / 64.0 << " ";
-    css << "FlatInterQP:" << (int)c->m_flatInterQP << " ";
-    css << "CCALFOnly:" << (int)c->m_ccalfOnly << " ";
-    css << "LevelLambda:" << c->m_levelLambdaVal / 64.0 << " ";
+
+    const bool tuneOptionSet = c->m_acBiasVal || c->m_txBias || c->m_sharpTx || c->m_varianceBoostStrength || c->m_qpScaleCompressStrengthVal
+                            || c->m_noiseNormStrength || c->m_sharpness || c->m_luminanceQpBias || c->m_qmMin < 15 || c->m_chromaQmMin < 15
+                            || c->m_tfStrength >= 0;
+    if( c->m_tune != VVENC_TUNE_NONE || tuneOptionSet )
+    {
+      css << "\n" << loglvl << "TUNE CFG: ";
+      css << "Tune:" << ( c->m_tune == VVENC_TUNE_GRAIN ? "grain" : c->m_tune == VVENC_TUNE_FILM ? "film" : "none" ) << " ";
+      css << "AcBias:" << c->m_acBiasVal / 16.0 << " ";
+      css << "TxBias:" << (int)c->m_txBias << " ";
+      css << "SharpTX:" << (int)c->m_sharpTx << " ";
+      css << "VarianceBoost:" << (int)c->m_varianceBoostStrength << " ";
+      if( c->m_varianceBoostStrength > 0 )
+      {
+        css << "(octile " << (int)c->m_varianceOctile << ", curve ";
+        if( c->m_varianceBoostCurve < 0 ) css << "auto) "; else css << (int)c->m_varianceBoostCurve << ") ";
+      }
+      css << "QpScaleCompress:" << c->m_qpScaleCompressStrengthVal / 16.0 << " ";
+      css << "NoiseNorm:" << (int)c->m_noiseNormStrength << " ";
+      css << "Sharpness:" << (int)c->m_sharpness << " ";
+      css << "LumaQpBias:" << (int)c->m_luminanceQpBias << " ";
+      css << "QM:" << (int)c->m_qmMin << "-" << (int)c->m_qmMax << "/" << (int)c->m_chromaQmMin << "-" << (int)c->m_chromaQmMax << " ";
+      css << "TFStrength:" << (int)c->m_tfStrength << " ";
+    }
 
     css << "\n" << loglvl << "PRE-ANALYSIS CFG: ";
     css << "STA:" << (int)c->m_sliceTypeAdapt << " ";
@@ -3659,13 +3789,9 @@ VVENC_DECL int vvenc_set_param(vvenc_config *c, const char *name, const char *va
     return VVENC_PARAM_BAD_NAME;
   }
 
-  bool bError = false;
-
-  std::string n(name);
   std::string v;
-  std::transform( n.begin(), n.end(), n.begin(), ::tolower );
 
-  if ( name[0] == '-'  || name[1] == '-' ) // name prefix given - not supported
+  if ( name[0] == '\0' || name[0] == '-' || name[1] == '-' ) // empty name or name prefix given - not supported
   {
     return VVENC_PARAM_BAD_NAME;
   }
@@ -3677,52 +3803,12 @@ VVENC_DECL int vvenc_set_param(vvenc_config *c, const char *name, const char *va
     v = ( value[0] == '=' ) ? value + 1 : value;
   }
 
-  if( n == "preset" )
-  {
-    using PresetToIntMap = std::map<std::string, vvencPresetMode>;
-    static const PresetToIntMap mapPresets = {
-                                      { "none",      vvencPresetMode::VVENC_NONE },
-                                      { "faster",    vvencPresetMode::VVENC_FASTER },
-                                      { "fast",      vvencPresetMode::VVENC_FAST },
-                                      { "medium",    vvencPresetMode::VVENC_MEDIUM },
-                                      { "slow",      vvencPresetMode::VVENC_SLOW },
-                                      { "slower",    vvencPresetMode::VVENC_SLOWER },
-                                      { "0",         vvencPresetMode::VVENC_FASTER },
-                                      { "1",         vvencPresetMode::VVENC_FAST },
-                                      { "2",         vvencPresetMode::VVENC_MEDIUM },
-                                      { "3",         vvencPresetMode::VVENC_SLOW },
-                                      { "4",         vvencPresetMode::VVENC_SLOWER },
-                                      { "medium_lowDecEnergy", vvencPresetMode::VVENC_MEDIUM_LOWDECNRG },
-                                      { "medium_lowdecenergy", vvencPresetMode::VVENC_MEDIUM_LOWDECNRG },
-                                      { "smart-slower", vvencPresetMode::VVENC_SMART_SLOWER },
-                                      { "smart_slower", vvencPresetMode::VVENC_SMART_SLOWER },
-                                      { "firstpass", vvencPresetMode::VVENC_FIRSTPASS },
-                                      { "tooltest",  vvencPresetMode::VVENC_TOOLTEST },
-                                      };
-
-    vvencPresetMode preset = vvencPresetMode::VVENC_NONE;
-    const PresetToIntMap::const_iterator iter = mapPresets.find(v);
-    iter != mapPresets.end()? preset = iter->second : vvencPresetMode::VVENC_NONE;
-    if ( preset == vvencPresetMode::VVENC_NONE )
-    {
-      return VVENC_PARAM_BAD_VALUE;
-    }
-    vvenc_init_preset( c, preset );
-    return 0;
-  }
-
   const std::string longName = std::string( "--" ) + name;  // the option parser takes long option names
   char *argv[2];
   argv[0]=(char*)longName.c_str();
   argv[1]=(char*)v.c_str();
 
-  int ret = vvenc_set_param_list ( c, 2, argv);
-  if( ret != 0 )
-  {
-    return ret;
-  }
-
-  return bError ? VVENC_PARAM_BAD_VALUE : 0;
+  return vvenc_set_param_list ( c, 2, argv);
 }
 
 VVENC_DECL int vvenc_set_param_list( vvenc_config *c, int argc, char* argv[] )
@@ -3733,8 +3819,19 @@ VVENC_DECL int vvenc_set_param_list( vvenc_config *c, int argc, char* argv[] )
   }
 
   apputils::VVEncAppCfg cVVEncAppCfg;
+  // as in the applications, a preset option applies the preset to the configuration at its position in the list;
+  // "none" is rejected without changing the configuration (vvenc_init_preset would reset the basic settings and fail)
+  bool badPreset = false;
+  cVVEncAppCfg.setPresetChangeCallback( [&badPreset]( vvenc_config* cfg, vvencPresetMode preset )
+  {
+    badPreset |= preset == vvencPresetMode::VVENC_NONE || apputils::initPresetKeepingTune( cfg, preset ) != 0;
+  } );
   std::stringstream cssO;
   int ret =  cVVEncAppCfg.parse( argc, argv, c, cssO );
+  if( ret == 0 && badPreset )
+  {
+    ret = VVENC_PARAM_BAD_VALUE;
+  }
 
   if( !cssO.str().empty() )
   {    

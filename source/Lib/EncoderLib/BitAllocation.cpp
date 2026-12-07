@@ -545,7 +545,7 @@ int BitAllocation::applyQPAdaptationSlice (const Slice* slice, const VVEncCfg* e
   const bool isSccStrongRC    = ((encCfg->m_LookAhead > 0 || encCfg->m_RCNumPasses == 2) && pic->isSccStrong);
   const bool isHighResolution = (std::min (encCfg->m_SourceWidth, encCfg->m_SourceHeight) > 1280);
   const int  minQP            = getMinAdaptedQP (slice, encCfg);
-  const bool useFrameWiseQPA  = (encCfg->m_QP > MAX_QP_PERCEPT_QPA) && (encCfg->m_framesToBeEncoded != 1) && (slice->TLayer > 0);
+  const bool useFrameWiseQPA  = (encCfg->m_configuredQP > MAX_QP_PERCEPT_QPA) && (encCfg->m_framesToBeEncoded != 1) && (slice->TLayer > 0);
   const uint32_t hpFrameRate  = (pic->force2ndOrder ? 32 : encCfg->m_FrameRate / encCfg->m_FrameScale);
   const int  bitDepth         = slice->sps->bitDepths[CH_L];
   double hpEnerPicNorm        = 1.0 / getAveragePictureActivity (encCfg->m_SourceWidth, encCfg->m_SourceHeight, (encCfg->m_RCNumPasses == 2 ? 0 : ctuPumpRedQP.back()),
@@ -680,26 +680,17 @@ int BitAllocation::applyQPAdaptationSlice (const Slice* slice, const VVEncCfg* e
     }
   }
 
-  if (encCfg->m_RCNumPasses == 2 && (encCfg->m_RCTargetBitrate > 0) && (ctuRCQPMemory != nullptr) && slice->pps->useDQP && (encCfg->m_internalUsePerceptQPATempFiltISlice == 2) && slice->isIntra() && ctuRCQPMemoryIndex >= 0)
+  if (encCfg->m_RCNumPasses == 2 && (encCfg->m_RCTargetBitrate > 0) && (ctuRCQPMemory != nullptr) && slice->pps->useDQP && (encCfg->m_internalUsePerceptQPATempFiltISlice == 2) && slice->isIntra() && (ctuRCQPMemoryIndex >= 0))
   {
-    // The first pass stores one block per I picture, a 4-bit value per CTU of its own picture. A downscaled first pass
-    // (FirstPassMode 3 and 4) codes the half-size picture with the same CTU size, so its block holds that smaller
-    // picture's CTUs and its CTU (i, j) covers the CTUs (2i .. 2i + 1, 2j .. 2j + 1) here; the clamp covers a last row
-    // or column that the half size, rounded down to a multiple of 8, leaves out.
-    const bool halfSize = encCfg->m_FirstPassMode > 2;
-    const int  memW     = halfSize ? int ((((encCfg->m_SourceWidth  >> 1) & ~7) + pcv.maxCUSize - 1) / pcv.maxCUSize) : 0;
-    const int  memH     = halfSize ? int ((((encCfg->m_SourceHeight >> 1) & ~7) + pcv.maxCUSize - 1) / pcv.maxCUSize) : 0;
     const int nCtu = int (ctuBoundingAddr - ctuStartAddr);
-    const int memBytes = halfSize ? ((memW * memH + 1) >> 1) : ((nCtu + 1) >> 1);
-    const int offs = ctuRCQPMemoryIndex * memBytes; // this I picture's first-pass memory (RateCtrl::getIntraPQPAIndex)
+    const int offs = ctuRCQPMemoryIndex * ((nCtu + 1) >> 1); // see RateCtrl::getIntraPQPAIndex
     std::vector<uint8_t>& ctuQPMem = *ctuRCQPMemory; // unpack 1st-pass reduction QPs
 
-    if ((ctuPumpRedQP.size() >= nCtu) && (memBytes > 0) && (ctuQPMem.size() >= offs + memBytes))
+    if ((ctuPumpRedQP.size() >= nCtu) && (ctuQPMem.size() >= offs + ((nCtu + 1) >> 1)))
     {
       for (uint32_t ctuRsAddr = ctuStartAddr; ctuRsAddr < ctuBoundingAddr; ctuRsAddr++)
       {
-        const uint32_t src = halfSize ? std::min (int (ctuRsAddr % pcv.widthInCtus) >> 1, memW - 1) + std::min (int (ctuRsAddr / pcv.widthInCtus) >> 1, memH - 1) * memW : ctuRsAddr;
-        ctuPumpRedQP[ctuRsAddr] = int ((src & 1) ? ctuQPMem[offs + (src >> 1)] >> 4 : ctuQPMem[offs + (src >> 1)] & 15) - 8;
+        ctuPumpRedQP[ctuRsAddr] = int ((ctuRsAddr & 1) ? ctuQPMem[offs + (ctuRsAddr >> 1)] >> 4 : ctuQPMem[offs + (ctuRsAddr >> 1)] & 15) - 8;
       }
     }
   }
@@ -770,13 +761,13 @@ int BitAllocation::applyQPAdaptationSlice (const Slice* slice, const VVEncCfg* e
         adaptedLumaQP = Clip3 (-slice->sps->qpBDOffset[CH_L], MAX_QP, adaptedLumaQP + pic->m_picShared->m_ctuBimQpOffset[ctuRsAddr]);
       }
       // reduce delta-QP variance, avoid wasting precious bit budget at low bit-rates
-      if ((encCfg->m_RCTargetBitrate == 0) && (3 + encCfg->m_QP > MAX_QP_PERCEPT_QPA) && (encCfg->m_framesToBeEncoded != 1))
+      if ((encCfg->m_RCTargetBitrate == 0) && (3 + encCfg->m_configuredQP > MAX_QP_PERCEPT_QPA) && (encCfg->m_framesToBeEncoded != 1))
       {
         const int retunedAdLumaQP = adaptedLumaQP + 1;
 
-        adaptedLumaQP = (std::max (0, 1 + MAX_QP_PERCEPT_QPA - encCfg->m_QP) * adaptedLumaQP + std::min (4, 3 + encCfg->m_QP - MAX_QP_PERCEPT_QPA) * aaQP + 2) >> 2;
+        adaptedLumaQP = (std::max (0, 1 + MAX_QP_PERCEPT_QPA - encCfg->m_configuredQP) * adaptedLumaQP + std::min (4, 3 + encCfg->m_configuredQP - MAX_QP_PERCEPT_QPA) * aaQP + 2) >> 2;
         if (adaptedLumaQP > retunedAdLumaQP) adaptedLumaQP = retunedAdLumaQP;
-        if (adaptedLumaQP < MAX_QP && encCfg->m_QP == MAX_QP_PERCEPT_QPA && slice->TLayer > 1) adaptedLumaQP++; // a fine-tuning
+        if (adaptedLumaQP < MAX_QP && encCfg->m_configuredQP == MAX_QP_PERCEPT_QPA && slice->TLayer > 1) adaptedLumaQP++; // a fine-tuning
       }
       if (isEncPass) ctuAvgLuma[ctuRsAddr - ctuStartAddr] = pic->ctuAdaptedQP[ctuRsAddr];
 
@@ -816,9 +807,9 @@ int BitAllocation::applyQPAdaptationSlice (const Slice* slice, const VVEncCfg* e
       pic->picInitialQP = Clip3 (minQP, MAX_QP, pic->picInitialQP + rcQpDiff); // used in applyQPAdaptationSubCtu
       averageAdaptedLumaQP = aaQP;
     }
-    else if ((encCfg->m_RCTargetBitrate == 0) && (3 + encCfg->m_QP > MAX_QP_PERCEPT_QPA) && (encCfg->m_framesToBeEncoded != 1) && (averageAdaptedLumaQP + 1 < aaQP))
+    else if ((encCfg->m_RCTargetBitrate == 0) && (3 + encCfg->m_configuredQP > MAX_QP_PERCEPT_QPA) && (encCfg->m_framesToBeEncoded != 1) && (averageAdaptedLumaQP + 1 < aaQP))
     {
-      const int lrQpDiff = (aaQP - averageAdaptedLumaQP) >> (encCfg->m_QP <= MAX_QP_PERCEPT_QPA ? 2 : 1); // for monotonous rate change at low rates
+      const int lrQpDiff = (aaQP - averageAdaptedLumaQP) >> (encCfg->m_configuredQP <= MAX_QP_PERCEPT_QPA ? 2 : 1); // for monotonous rate change at low rates
 
       averageAdaptedLambda = pow (2.0, double (lrQpDiff) / 3.0);
       for (uint32_t ctuRsAddr = ctuStartAddr; ctuRsAddr < ctuBoundingAddr; ctuRsAddr++)
@@ -893,13 +884,13 @@ int BitAllocation::applyQPAdaptationSubCtu (const Slice* slice, const VVEncCfg* 
     adaptedSubCtuQP = Clip3 (-slice->sps->qpBDOffset[CH_L], MAX_QP, adaptedSubCtuQP + pic->m_picShared->m_ctuBimQpOffset[getCtuAddr (pos, *pic->cs->pcv)]);
   }
   // reduce the delta-QP variance, avoid wasting precious bit budget at low bit-rates
-  if ((encCfg->m_RCTargetBitrate == 0) && (3 + encCfg->m_QP > MAX_QP_PERCEPT_QPA) && (slice->sliceQp >= 0) && (encCfg->m_framesToBeEncoded != 1))
+  if ((encCfg->m_RCTargetBitrate == 0) && (3 + encCfg->m_configuredQP > MAX_QP_PERCEPT_QPA) && (slice->sliceQp >= 0) && (encCfg->m_framesToBeEncoded != 1))
   {
     const int retunedAdLumaQP = adaptedSubCtuQP + 1;
 
-    adaptedSubCtuQP = (std::max (0, 1 + MAX_QP_PERCEPT_QPA - encCfg->m_QP) * adaptedSubCtuQP + std::min (4, 3 + encCfg->m_QP - MAX_QP_PERCEPT_QPA) * slice->sliceQp + 2) >> 2;
+    adaptedSubCtuQP = (std::max (0, 1 + MAX_QP_PERCEPT_QPA - encCfg->m_configuredQP) * adaptedSubCtuQP + std::min (4, 3 + encCfg->m_configuredQP - MAX_QP_PERCEPT_QPA) * slice->sliceQp + 2) >> 2;
     if (adaptedSubCtuQP > retunedAdLumaQP) adaptedSubCtuQP = retunedAdLumaQP;
-    if (adaptedSubCtuQP < MAX_QP && encCfg->m_QP >= MAX_QP_PERCEPT_QPA) adaptedSubCtuQP++; // for monotonous rate change, l. 507
+    if (adaptedSubCtuQP < MAX_QP && encCfg->m_configuredQP >= MAX_QP_PERCEPT_QPA) adaptedSubCtuQP++; // for monotonous rate change, l. 507
   }
   if (isEncPass)
   {
