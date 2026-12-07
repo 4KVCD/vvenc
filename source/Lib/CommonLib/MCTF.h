@@ -351,12 +351,13 @@ private:
   int                   m_tfLeafQp  = 0;
 
   // The temporal residual of the film grain for the improved analysis (--fga 2) of the picture orig with POC poc, from
-  // its neighbours POC - 1 and POC + 1 in picFifo, motion compensated with the vectors estimated for the filter (their
-  // entries in srcFrameInfo).
+  // its neighbours in refs, motion compensated with the vectors estimated for the filter: POC - 1 and POC + 1, or, with
+  // the references that repeat the picture left out of refs (repeatsLeftOut), the nearest picture on each side inside
+  // the shot (picFifo gives the scene cuts).
   // Returns the variance of the residual relative to the grain variance: 6 with both neighbours, 2 with one, and 0,
   // with no residual made, with none.
   int  fgaTemporalResidual( const PelStorage& orig, int poc, const std::deque<Picture*>& picFifo,
-                            const std::deque<TemporalFilterSourcePicInfo>& srcFrameInfo,
+                            const std::deque<TemporalFilterSourcePicInfo>& refs, bool repeatsLeftOut,
                             PelStorage& residual ) const;
 
   // sigmaSqOfComp, when set, replaces the filter's sigma squared per component (the tune's SVT-AV1-style strength).
