@@ -111,7 +111,16 @@ bool fgaIsZeroBlockCore ( const Pel* src, int stride );
 void fgaSquaredDct16    ( const Pel* src, int stride, int maxRange, double* sum );
 void fgaResidualRowCore ( const Pel* cur, const Pel* prev, const Pel* next, int n, Pel* dst );
 
-struct LostGrainSpectrum;   // CommonLib/Picture.h
+// Film grain analysis: the 16x16 DCT power of a picture component's flat original blocks with one 8-bit block mean, and of
+// the same blocks of the reconstruction, summed over the picture (FGAnalyzer::lostGrainSpectra). The film grain SEI is
+// scaled down to the grain power the coding lost (FGLostGrainFit::xFitToLostGrain).
+struct LostGrainSpectrum
+{
+  int    mean8  = 0;
+  int    blocks = 0;
+  double orig[ 256 ] = {};
+  double reco[ 256 ] = {};
+};
 
 class FGAnalyzer
 {

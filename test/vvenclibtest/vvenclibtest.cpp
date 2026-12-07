@@ -1490,7 +1490,7 @@ static void fillCutEvery4Frames( vvencYUVBuffer& yuv, uint64_t frame )
 }
 
 // The film grain analysis looks at every shot start, and one access unit carries the analyses of all of a GOP's cuts:
-// every parameter set must be kept until the pictures it applies to are written (EncGOP::xFilmGrainParametersAt checks).
+// every parameter set must be kept until the pictures it applies to are written (FilmGrainSei::xFilmGrainParametersAt checks).
 int checkFgaSceneCuts()
 {
   struct Case { int fga; int numThreads; };

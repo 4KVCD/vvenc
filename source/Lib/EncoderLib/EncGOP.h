@@ -61,6 +61,7 @@ POSSIBILITY OF SUCH DAMAGE.
 #include <tuple>
 #include "EncStage.h"
 #include "SEIFilmGrainAnalyzer.h"
+#include "SEIFilmGrainFit.h"
 
 #include <vector>
 #include <list>
@@ -114,33 +115,6 @@ struct RateCapParam {
 };
 
 // ====================================================================================================================
-// film grain parameters estimated by the film grain analysis, as signalled in the FGC SEI
-struct FilmGrainParam {
-  int               log2ScaleFactor = 0;
-  SeiFgc::CompModel compModel[ MAX_NUM_COMP ];
-  // With the lost-grain fit (--fga 2 and 3, EncGOP::xLostGrainSei): the shot the set belongs to (the start of its first
-  // set) and the set's SEI fitted to the grain the coding lost, fitted once (EncGOP::xFreezeLostGrainFit).
-  int               shotStartPoc = std::numeric_limits<int>::min();
-  bool              fitFrozen    = false;
-  SeiFgc            fit;
-
-  FilmGrainParam() = default;
-  // The parameters of the analysis, with the grain strength set to strength percent of the analysed grain.
-  FilmGrainParam( const FGAnalyzer& fgAnalyzer, double strength )
-  {
-    fgAnalyzer.getSignalledParameters( strength, log2ScaleFactor, compModel );
-    for( auto& cm : compModel )
-    {
-      // only the signalled intervals and model values, as the SEI writer expects
-      cm.intensityValues.resize( cm.numIntensityIntervals );
-      for( auto& iv : cm.intensityValues )
-      {
-        iv.compModelValue.resize( cm.numModelValues );
-      }
-    }
-  }
-};
-
 class EncGOP : public EncStage
 {
 private:
@@ -228,59 +202,7 @@ private:
   std::unique_ptr<FgaTask>             m_fgaConsumed;   ///< the last consumed task, kept until the next one has run
   FgaTask*                             m_fgaLast = nullptr;   ///< the last submitted task
   int                                  m_fgaPrevAnalysedPoc = std::numeric_limits<int>::min();   ///< POC of the last analysed picture
-  // The film grain parameter sets by the POC from which they apply in output order: an analysis applies from the
-  // picture after the previously analysed one, or from a scene cut between them, but never before the picture after
-  // the last written one. A set is kept while a picture not written yet may need it (xAddFilmGrainParameters).
-  std::map<int, FilmGrainParam> m_fgcByStartPoc;
-  // The lowest POC whose access unit is not written yet, and the written POCs above it; in the pass that analyses.
-  int                       m_fgcFirstUnwrittenPoc = 0;
-  std::set<int>             m_fgcWrittenAfterUnwritten;
-  bool                      m_fgcCompSignalled[ MAX_NUM_COMP ] = { false, false, false };   ///< components present in a parameter set so far
-  // The latest access units written in the current coded layer video sequence (more than two GOPs), with the film
-  // grain characteristics in effect for each, and whether a RASL picture carried a film grain SEI since the last other
-  // picture; to decide where the SEI is needed.
-  static constexpr size_t   FGC_SEI_HISTORY = 160;
-  std::map<int, SeiFgc>     m_fgcWritten;
-  bool                      m_fgcRaslSeiPending = false;
-  // Access units written before the first picture of their parameter set in output order, whose film grain
-  // characteristics are those of the set's lost-grain fit, not fitted yet (xLostGrainSei): their m_fgcWritten entries
-  // are filled when it is.
-  std::set<int>             m_fgcDeferred;
-  // The film grain SEI fitted to the grain the coding lost (--fga 2 and 3, xLostGrainSei). Per temporal layer, the
-  // spectra of its latest written picture (FGAnalyzer::lostGrainSpectra) with the shot of its parameter set, and the
-  // layer's pictures per GOP, its weight in the pool of a fit.
-  struct LostGrainPicture
-  {
-    int                            shotStartPoc = std::numeric_limits<int>::min();
-    bool                           intra        = false;
-    std::vector<LostGrainSpectrum> spectra[ MAX_NUM_COMP ];
-  };
-  std::vector<LostGrainPicture> m_lostGrainLatest;
-  std::vector<int>              m_lostGrainLayerWeight;
-  // What a fit is limited by, so that the synthesized grain does not pulse: the shot of the last fit that limits the next
-  // (at first the first shot, which starts at min) and the first picture of its parameter set (the next fit's rise limit
-  // counts the pictures since), per component and intensity interval its cut-offs and scaling factor, per component its
-  // cut-off shift, and with the auto-regressive model (--fga 3) the grain of the filter last fitted
-  // (FGAnalyzer::arGrain is computed once per filter).
-  struct LostGrainFitted
-  {
-    int h, w, scale;
-  };
-  using LostGrainKey = std::tuple<int, int, int>;   ///< component, interval lower and upper bound
-  struct ArGrainOfFilter
-  {
-    std::vector<int>    filter;   ///< log2 scale factor, then the model values after the scaling factor
-    FGAnalyzer::ArGrain grain;
-  };
-  struct LostGrainState
-  {
-    int                                     shotStartPoc = std::numeric_limits<int>::min();
-    int                                     setFirstPoc  = std::numeric_limits<int>::min();
-    std::map<LostGrainKey, LostGrainFitted> fitted;
-    std::map<int, std::pair<int, int>>      shift;   ///< component -> (dh, dw)
-    ArGrainOfFilter                         arGrain[ MAX_NUM_COMP ];
-  };
-  LostGrainState            m_lostGrainState;
+  FilmGrainSei              m_fgSei;                      ///< the film grain SEI messages (--fga)
 
 public:
   EncGOP( MsgLog& msglog );
@@ -342,26 +264,7 @@ private:
   void xWritePicture                  ( Picture& pic, AccessUnitList& au, bool isEncodeLtRef );
   int  xWriteParameterSets            ( Picture& pic, AccessUnitList& accessUnit, HLSWriter& hlsWriter );
   int  xWritePictureSlices            ( Picture& pic, AccessUnitList& accessUnit, HLSWriter& hlsWriter );
-  void xAddFilmGrainParameters       ( const FgaTask& task );
-  const FilmGrainParam& xFilmGrainParametersAt( int poc ) const;
-  FilmGrainParam& xFilmGrainParametersAt( int poc );
-  SeiFgc xFilmGrainSei                ( const FilmGrainParam& param, ChromaFormat chromaFormat );
-  bool xFilmGrainSeiNeeded           ( const Slice& slice, SeiFgc& sei, ChromaFormat chromaFormat, bool scaled );
   bool xAnalysesFilmGrain            ( ) const;
-  void xMarkFilmGrainPocWritten      ( int poc );
-  bool xFitsLostGrain                ( ) const;
-  void xStoreLostGrainSpectra        ( Picture& pic ) const;
-  void xKeepLostGrainSpectra         ( Picture& pic, const Slice& slice );
-  bool xLostGrainSei                 ( int poc, bool required, ChromaFormat chromaFormat, SeiFgc& sei );
-  void xFreezeLostGrainFit           ( int poc, ChromaFormat chromaFormat );
-  void xFitToLostGrain               ( int shotStartPoc, ChromaFormat chromaFormat, int numPics, LostGrainState& state,
-                                       SeiFgc& sei ) const;
-  static void xFitLostGrainAr        ( int c, int bitDepth, int log2ScaleFactor, int numPics,
-                                       const std::vector<FGAnalyzer::LostGrainPower>& power, LostGrainState& state,
-                                       SeiFgc::CompModel& cm );
-  static void xFitLostGrain          ( int c, int bitDepth, bool chroma420, int log2ScaleFactor, int numPics,
-                                       const std::vector<FGAnalyzer::LostGrainPower>& power, LostGrainState& state,
-                                       SeiFgc::CompModel& cm );
   void xWriteLeadingSEIs              ( Picture& pic, AccessUnitList& accessUnit );
   void xWriteTrailingSEIs             ( const Picture& pic, AccessUnitList& accessUnit, std::string& digestStr );
   int  xWriteVPS                      ( AccessUnitList &accessUnit, const VPS *vps, HLSWriter& hlsWriter );
