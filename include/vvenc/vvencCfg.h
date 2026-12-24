@@ -818,8 +818,8 @@ typedef struct vvenc_config
 #define VVENC_SET_CUTREE_PIC_STRENGTH(s) ((uint8_t)((s)*32+0.5))
   uint8_t             m_cuTreePicStrength;                                               // CU-tree (BIM 1), random access: picture QPs from the CU tree's dependency estimate
                                                                                          // in place of the temporal layers' QP offsets, scaled by this 5-bit fixed point value (default 0: off),
-                                                                                         // e.g. VVENC_SET_CUTREE_PIC_STRENGTH(2.0); at constant QP the encoder codes at QP + round( 3 + 2 * strength ),
-                                                                                         // to offset the lower QPs of the referenced pictures (calibrated at strength 2, GOP 32)
+                                                                                         // e.g. VVENC_SET_CUTREE_PIC_STRENGTH(2.0); at constant QP the unreferenced pictures keep the QP those
+                                                                                         // offsets give them, and the referenced ones get lower QPs (calibrated at strength 2, GOP 32)
 
   // Psychovisual tune, ported from SVT-AV1-HDR and SVT-AV1-Essential (option names, ranges and meanings are theirs).
   // vvenc_init_tune sets a tune's values; every field below can be changed after it. Defaults: everything off.

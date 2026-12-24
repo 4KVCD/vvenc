@@ -222,12 +222,9 @@ void EncLib::initPass( int pass, const char* statsFName )
       // restore encoder config for final 2nd RC pass
       const_cast<VVEncCfg&>(m_encCfg) = m_orgCfg;
       m_rateCtrl->init( m_encCfg );
-      // rate control's base QP is a configured QP: CuTreePicStrength codes at the coding QP for it, as at constant QP
-      // (VVEncCfg::xInitCfgMembers); the same QP without CuTreePicStrength
-      VVEncCfg& finalPassCfg      = const_cast<VVEncCfg&>(m_encCfg);
-      finalPassCfg.m_QP           = m_rateCtrl->getBaseQP();
-      finalPassCfg.m_configuredQP = finalPassCfg.m_QP;
-      finalPassCfg.m_QP           = getCodingQp( finalPassCfg );
+      // rate control's base QP is a configured QP: CuTreePicStrength codes at the coding QP for it, as at constant
+      // QP. Without CuTreePicStrength both are the same QP.
+      const_cast<VVEncCfg&>(m_encCfg).setConfiguredQP( m_rateCtrl->getBaseQP() );
       xDecideVeryLowQP();
     }
     if( m_encCfg.m_RCTargetBitrate > 0 && !m_encCfg.m_LookAhead )
@@ -398,7 +395,7 @@ void EncLib::xDecideVeryLowQP()
   VVEncCfg& cfg = const_cast<VVEncCfg&>(m_encCfg);
   // the options the config left at 2 (below QP 16). getBaseQP() leans towards a QP from the resolution, so at these
   // targets the pictures run lower than it says: one higher than constant QP's limit. m_QP here is getBaseQP(), the QP
-  // the pictures are coded at, and m_orgCfg.m_QP is already the coding QP (VVEncCfg::xInitCfgMembers): no getCodingQp()
+  // the pictures are coded at, and m_orgCfg.m_QP is already the coding QP (VVEncCfg::xInitCfgMembers): no getCodingQP()
   // offset on top of either
   const bool veryLowQP = m_encCfg.m_QP <= VVENC_VERY_LOW_QP;
 

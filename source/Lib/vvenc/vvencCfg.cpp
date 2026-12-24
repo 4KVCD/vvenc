@@ -1597,7 +1597,10 @@ VVENC_DECL bool vvenc_init_config_parameter( vvenc_config *c )
   // there, below QP 16 (the coding QP). Under rate control m_QP is only a guess: with two passes the second one decides, once
   // the first has shown what QP the target means (EncLib::xDecideVeryLowQP); with one pass value 2 counts as above QP 16.
   const bool decidedInSecondPass = c->m_RCTargetBitrate > 0 && c->m_RCNumPasses == 2;
-  const bool veryLowQP           = c->m_RCTargetBitrate == 0 && vvenc::getCodingQp( *c ) < VVENC_VERY_LOW_QP;
+  // getCodingQP needs the GOP list, which is set up further below. Around this limit it is the configured QP plus 6 with
+  // CuTreePicStrength (GOP 32)
+  const int  codingQP            = c->m_QP + ( c->m_cuTreePicStrength > 0 ? 6 : 0 );
+  const bool veryLowQP           = c->m_RCTargetBitrate == 0 && codingQP < VVENC_VERY_LOW_QP;
   if( c->m_mctfKeepDetail == 2 && !( decidedInSecondPass && c->m_vvencMCTF.MCTF ) )
   {
     // above this the band costs more than it brings: larger files and visible steps between coded and skipped blocks
@@ -3639,8 +3642,12 @@ VVENC_DECL const char* vvenc_get_config_as_string( vvenc_config *c, vvencMsgLeve
       css << "(CU-tree, strength " << c->m_cuTreeStrength / 32.0 << ", blocks " << (int)c->m_cuTreeBlockSize
           << ", look-ahead up to " << vvenc::getCuTreeLookAheadGops( *c ) << " GOP(s)";
       if( c->m_cuTreePicStrength > 0 ) css << ", picture strength " << c->m_cuTreePicStrength / 32.0;
-      // with a target bitrate the rate control sets the QP
-      if( c->m_cuTreePicStrength > 0 && c->m_RCTargetBitrate == 0 ) css << ", coded at QP " << vvenc::getCodingQp( *c );
+      if( c->m_cuTreePicStrength > 0 && c->m_RCTargetBitrate == 0 ) // with a target bitrate the rate control sets the QP
+      {
+        const int codingQp = vvenc::getCodingQP( *c, c->m_QP );
+        const int nextQp   = vvenc::getCodingQP( *c, c->m_QP + 1 );
+        css << ", coded at QP " << codingQp + c->m_QPFractionVal / 256.0 * ( nextQp - codingQp );
+      }
       css << ") ";
     }
 
