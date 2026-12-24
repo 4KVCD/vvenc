@@ -1437,6 +1437,50 @@ static bool check_LMLumaDownsample420( IntraPrediction* ref, IntraPrediction* op
   return true;
 }
 
+static bool check_LMLumaDownsampleCollocated420( IntraPrediction& ref, IntraPrediction& opt )
+{
+  printf( "Testing IntraPrediction::LMLumaDownsampleCollocated420\n" );
+  std::mt19937 random{ 10321 };
+  const Pel canary = 0x5a5a;
+  for( int width : { 1, 2, 3, 4, 7, 8, 12, 15, 16, 31, 32, 64 } )
+  {
+    for( int height : { 1, 2, 4, 8, 16 } )
+    {
+      for( bool leftAvailable : { false, true } )
+      {
+        const int srcStride = 2 * width + int( leftAvailable );
+        const int dstStride = width + 5;
+        std::vector<Pel> source( ( 2 * height + 1 ) * srcStride );
+        std::vector<Pel> above( 2 * width );
+        const Pel* src = source.data() + srcStride + int( leftAvailable );
+        for( int bitDepth : { 8, 10, 12, 16 } )
+        {
+          const int offset = bitDepth == 16 ? 32768 : 0;
+          const unsigned mask = ( 1u << bitDepth ) - 1;
+          const auto sample = [&]() { return Pel( int( random() & mask ) - offset ); };
+          std::generate( source.begin(), source.end(), sample );
+          std::generate( above.begin(), above.end(), sample );
+          for( const Pel* firstAbove : { src, src - srcStride, static_cast<const Pel*>( above.data() ) } )
+          {
+            std::vector<Pel> expected( height * dstStride + 2, canary );
+            std::vector<Pel> actual = expected;
+            ref.LMLumaDownsampleCollocated420( src, srcStride, firstAbove, expected.data() + 1, dstStride, width,
+                                               height, leftAvailable );
+            opt.LMLumaDownsampleCollocated420( src, srcStride, firstAbove, actual.data() + 1, dstStride, width, height,
+                                               leftAvailable );
+            if( expected != actual )
+            {
+              printf( "CCLM collocated mismatch at %dx%d bd=%d left=%d\n", width, height, bitDepth, leftAvailable );
+              return false;
+            }
+          }
+        }
+      }
+    }
+  }
+  return true;
+}
+
 // Reference sample smoothing, samples up to 14 bit (the documented range of the SIMD version)
 static bool check_IntraFilterRefSamples( IntraPrediction* ref, IntraPrediction* opt, unsigned num_cases )
 {
@@ -1851,6 +1895,7 @@ static bool test_IntraPred()
 
   passed = check_IntraPredAngleLuma( &ref, &opt, num_cases ) && passed;
   passed = check_LMLumaDownsample420( &ref, &opt, num_cases ) && passed;
+  passed = check_LMLumaDownsampleCollocated420( ref, opt ) && passed;
   passed = check_IntraFilterRefSamples( &ref, &opt, num_cases ) && passed;
   passed = check_IntraPredAngleChroma( &ref, &opt, num_cases ) && passed;
   passed = check_IntraAnglePDPC( &ref, &opt ) && passed;
@@ -2447,18 +2492,53 @@ static bool check_fastPelKernels( TCoeffOps* opt )
 
         for( int cutoff = N <= 4 ? N : 4; cutoff <= std::min( N, 32 ); cutoff += N <= 4 ? N : 4 )
         {
-          for( int dist = 0; dist < 2; dist++ )
+          for( int dist = 0; dist < 4; ++dist )
           {
             if( opt->fastFwdPel[trType][sizeIdx] )
             {
               const TMatrixCoeff* tc = trCoreMatrix( TRANSFORM_FORWARD, trType, sizeIdx );
               const int shift = rng.get( N == 2 ? 0 : 1, 16 );
-              const int rnd   = shift ? 1 << ( shift - 1 ) : 0;
+              const int rnd = shift ? 1 << ( shift - 1 ) : 0;
+              const bool dct2Pel32 = N == 32 && trType == DCT2;
 
               std::vector<Pel> src( stride * line + 8 );
               for( Pel& v : src )
               {
-                v = Pel( dist ? ( rng.get( 0, 1 ) ? 16383 : -16384 ) : int( rng.get( 0, 4095 ) ) - 2048 );
+                if( dist == 0 )
+                {
+                  v = Pel( int( rng.get( 0, 4095 ) ) - 2048 );
+                }
+                else if( dist == 1 )
+                {
+                  v = Pel( rng.get( 0, 1 ) ? 16383 : -16384 );
+                }
+                else if( dist == 2 && dct2Pel32 )
+                {
+                  v = static_cast<Pel>( static_cast<int>( rng.get( 0, 62 ) ) - 31 );
+                }
+                else
+                {
+                  v = static_cast<Pel>( static_cast<int>( rng.get( 0, 255 ) ) - 128 );
+                }
+              }
+
+              if( dist == 2 )
+              {
+                src[0] = dct2Pel32 ? -31 : -128;
+                src[1] = dct2Pel32 ? 31 : 127;
+              }
+              else if( dist == 3 )
+              {
+                // Place wide values in the last rows to exercise mixed-byte and fold-limit fallbacks.
+                src[( line - 1 ) * stride + N - 1] = -16384;
+                src[( line - 2 ) * stride + N - 1] = 16383;
+                if( dct2Pel32 )
+                {
+                  for( int column : { 0, 15, 16, 31 } )
+                  {
+                    src[( line - 1 ) * stride + column] = 8192;
+                  }
+                }
               }
 
               std::vector<TCoeff> dst0( N * line, 0x5a5a5a5a ), dst1( N * line, 0x5a5a5a5a );
@@ -2477,7 +2557,8 @@ static bool check_fastPelKernels( TCoeffOps* opt )
               opt->fastFwdPel[trType][sizeIdx]( src.data(), stride, dst1.data(), shift, line, N - cutoff );
 
               std::ostringstream sstm;
-              sstm << "fastFwdPel trType=" << trType << " N=" << N << " line=" << line << " cutoff=" << cutoff << " shift=" << shift << " inputs=" << dist;
+              sstm << "fastFwdPel trType=" << trType << " N=" << N << " line=" << line << " cutoff=" << cutoff
+                   << " shift=" << shift << " inputs=" << dist;
               passed = compare_values_1d( sstm.str(), dst0.data(), dst1.data(), N * line ) && passed;
             }
           }
@@ -2486,6 +2567,67 @@ static bool check_fastPelKernels( TCoeffOps* opt )
     }
   }
 
+  return passed;
+}
+
+static bool check_fastPelDct2_64FoldedRange( const TCoeffOps& ops )
+{
+  const auto forward = ops.fastFwdPel[DCT2][5];
+  if( !forward )
+  {
+    return true;
+  }
+
+  constexpr int size = 64;
+  constexpr int line = 4;
+  constexpr int stride = size + 7;
+  constexpr int guard = 8;
+  constexpr Pel endpoints[][2] = { { -64, 63 }, { -16384, 16383 }, { -16384, -16384 } };
+  constexpr TCoeff sentinel = 0x5a5a5a5a;
+  const TMatrixCoeff* matrix = g_trCoreDCT2P64[TRANSFORM_FORWARD][0];
+  std::vector<Pel> src( line * stride, 0 );
+  for( int i = 0; i < line; ++i )
+  {
+    for( int x = 0; x < size; ++x )
+    {
+      src[i * stride + x] = static_cast<Pel>( ( 13 * i + 3 * x ) % 127 - 63 );
+    }
+  }
+
+  bool passed = true;
+  for( const auto& values : endpoints )
+  {
+    // Place the fold limit in the second pair, after the first pair has already written its outputs.
+    src[2 * stride] = values[0];
+    src[2 * stride + size - 1] = values[1];
+    for( int cutoff : { 4, 8, 16, 32 } )
+    {
+      for( int shift : { 1, 12, 31 } )
+      {
+        alignas( 32 ) TCoeff expected[line * size + 2 * guard];
+        alignas( 32 ) TCoeff actual[line * size + 2 * guard];
+        std::fill( std::begin( expected ), std::end( expected ), sentinel );
+        std::fill( std::begin( actual ), std::end( actual ), sentinel );
+        for( int f = 0; f < cutoff; ++f )
+        {
+          for( int i = 0; i < line; ++i )
+          {
+            int sum = 0;
+            for( int x = 0; x < size; ++x )
+            {
+              sum += src[i * stride + x] * matrix[f * size + x];
+            }
+            expected[guard + f * line + i] = ( sum + ( 1 << ( shift - 1 ) ) ) >> shift;
+          }
+        }
+        forward( src.data(), stride, actual + guard, shift, line, size - cutoff );
+        std::ostringstream label;
+        label << "64-point forward Pel fold " << values[0] << "," << values[1] << " cutoff=" << cutoff
+              << " shift=" << shift;
+        passed = compare_values_1d( label.str(), expected, actual, line * size + 2 * guard ) && passed;
+      }
+    }
+  }
   return passed;
 }
 
@@ -2654,6 +2796,7 @@ static bool test_TCoeffOps()
   passed = check_fastFwdDCT2( &ref, &opt, 3, 32 ) && passed;
   passed = check_fastFwdDCT2( &ref, &opt, 4, 64 ) && passed;
   passed = check_fastPelKernels( &opt ) && passed;
+  passed = check_fastPelDct2_64FoldedRange( opt ) && passed;
 
   passed = check_fastFwdCore_1D( &ref, &opt, num_cases, 0, 4 ) && passed;
   passed = check_fastFwdCore_1D( &ref, &opt, num_cases, 1, 8 ) && passed;
@@ -4461,6 +4604,42 @@ static bool check_HADs( RdCost* ref, RdCost* opt, unsigned num_cases, int width,
     passed = compare_value( sstm.str(), sum_ref, sum_opt ) && passed;
   }
 
+  if( width == 8 && height == 8 && !fast && !generic && !stop )
+  {
+    constexpr int orgStride = 13;
+    constexpr int curStride = 17;
+    std::array<Pel, orgStride * 8 + 1> org{};
+    std::array<Pel, curStride * 8 + 3> cur{};
+    for( int y = 0; y < 8; ++y )
+    {
+      for( int x = 0; x < 8; ++x )
+      {
+        org[1 + y * orgStride + x] = Pel( ( 37 * x + 109 * y + 13 * x * y ) & 1023 );
+        cur[3 + y * curStride + x] = Pel( ( 119 * x + 11 * y + 7 * x * x ) & 1023 );
+      }
+    }
+
+    const CPelBuf original( org.data() + 1, orgStride, 8, 8 );
+    const CPelBuf current( cur.data() + 3, curStride, 8, 8 );
+    const DistParam scalar = ref->setDistParam( original, current, 10, DF_HAD );
+    const DistParam active = opt->setDistParam( original, current, 10, DF_HAD );
+    for( int position = 0; position < 64; ++position )
+    {
+      const int x = position % 8;
+      const int y = position / 8;
+      Pel& orgSample = org[1 + y * orgStride + x];
+      Pel& curSample = cur[3 + y * curStride + x];
+      const Pel savedOrg = orgSample;
+      const Pel savedCur = curSample;
+      orgSample = ( position & 1 ) ? 1023 : 0;
+      curSample = ( position & 1 ) ? 0 : 1023;
+      const std::string label = "8x8 Hadamard parity impulse " + std::to_string( position );
+      passed = compare_value( label, scalar.distFunc( scalar ), active.distFunc( active ) ) && passed;
+      orgSample = savedOrg;
+      curSample = savedCur;
+    }
+  }
+
   // 64 rows are at least two rows of tiles in every kernel, so a kernel that never stops early ignores the limit
   if( stop && height >= 64 && !( stoppedEarly[0] && stoppedEarly[1] ) )
   {
@@ -4515,6 +4694,161 @@ static bool check_bvBitsLineIBC( RdCost* ref, RdCost* opt, unsigned num_cases )
     if( !compare_values_1d( sstm.str() + " column", bitsRef.data(), bitsOpt.data(), count ) )
     {
       return false;
+    }
+  }
+  return true;
+}
+
+static bool check_RasterFourSads( RdCost& reference, RdCost& optimized )
+{
+  printf( "Testing four-position raster SAD and its fallback\n" );
+
+  for( int width : { 16, 32 } )
+  {
+    for( int variant = 0; variant < 7; ++variant )
+    {
+      const int height = variant == 3 ? width - 8 : width;
+      const int bitDepth = variant == 4 ? 8 : 10;
+      const int subShift = variant == 5 ? 0 : 1;
+      const int refStride = width + ( variant == 6 ? 16 : 33 );
+      const int orgStride = width + 5;
+      const int maxSample = ( 1 << bitDepth ) - 1;
+      std::vector<Pel> original( orgStride * height );
+      std::vector<Pel> current( refStride * ( height + 1 ) );
+
+      std::array<const Pel*, 4> refs;
+      for( int k = 0; k < 4; ++k )
+      {
+        const int x = variant == 1 ? 8 * ( 3 - k ) : ( variant == 6 ? 2 : 8 ) * k;
+        const int y = variant == 2 && k >= 2 ? 1 : 0;
+        refs[k] = current.data() + y * refStride + x;
+      }
+
+      DistParam cost;
+      optimized.setDistParam( cost, CPelBuf( original.data(), orgStride, width, height ), refs[0], refStride, bitDepth,
+                              COMP_Y, subShift );
+      if( cost.sadFourPositions == nullptr )
+      {
+        return true;
+      }
+      const std::string description =
+          "Raster SAD width=" + std::to_string( width ) + " geometry=" + std::to_string( variant );
+
+      InputGenerator<Pel> input( static_cast<unsigned>( bitDepth ), false );
+      for( int pattern = 0; pattern < 3; ++pattern )
+      {
+        if( pattern == 0 )
+        {
+          std::generate( original.begin(), original.end(), input );
+          std::generate( current.begin(), current.end(), input );
+        }
+        else
+        {
+          std::fill( original.begin(), original.end(), Pel( pattern == 1 ? 2 * maxSample : -maxSample ) );
+          std::fill( current.begin(), current.end(), Pel( pattern == 1 ? 0 : maxSample ) );
+        }
+
+        DistParam scalar = cost;
+        scalar.maximumDistortionForEarlyExit = MAX_DISTORTION;
+        const auto scalarSad = reference.m_afpDistortFunc[0][DF_SAD + Log2( width )];
+        std::array<Distortion, 4> expected;
+        for( int k = 0; k < 4; ++k )
+        {
+          scalar.cur.buf = refs[k];
+          expected[k] = scalarSad( scalar );
+        }
+
+        std::array<Distortion, 4> actual;
+        for( Distortion limit : { Distortion( 0 ), expected[0], MAX_DISTORTION } )
+        {
+          cost.maximumDistortionForEarlyExit = limit;
+          cost.sadFourPositions( cost, refs.data(), actual.data() );
+          for( int k = 0; k < 4; ++k )
+          {
+            if( expected[k] > limit )
+            {
+              if( !compare_value( description + " above limit", true, actual[k] > limit ) )
+              {
+                return false;
+              }
+            }
+            else if( !compare_value( description, expected[k], actual[k] ) )
+            {
+              return false;
+            }
+          }
+        }
+      }
+    }
+  }
+  return true;
+}
+
+static bool check_HAD2SAD( RdCost& ref, RdCost& opt )
+{
+  constexpr int sizes[] = { 4, 8, 16, 32, 64, 128 };
+  const auto reference = ref.m_afpDistortFunc[0][DF_HAD_2SAD];
+  const auto combined  = opt.m_afpDistortFunc[0][DF_HAD_2SAD];
+  alignas( 32 ) std::array<Pel, MAX_CU_SIZE * MAX_CU_SIZE> org{};
+  alignas( 32 ) std::array<Pel, MAX_CU_SIZE * MAX_CU_SIZE> cur{};
+  for( const int width : sizes )
+  {
+    for( const int height : sizes )
+    {
+      for( const int bitDepth : { 8, 10 } )
+      {
+        const int maxSample = ( 1 << bitDepth ) - 1;
+        InputGenerator<Pel> samples{ static_cast<unsigned>( bitDepth ), false };
+        for( int pattern = 0; pattern < 5; ++pattern )
+        {
+          for( int y = 0; y < height; ++y )
+          {
+            for( int x = 0; x < width; ++x )
+            {
+              Pel orgSample = samples();
+              Pel curSample = samples();
+              if( pattern == 0 )
+              {
+                curSample = orgSample;
+              }
+              else if( pattern == 1 )
+              {
+                orgSample = static_cast<Pel>( maxSample );
+                curSample = 0;
+              }
+              else if( pattern == 2 )
+              {
+                orgSample = 0;
+                curSample = static_cast<Pel>( maxSample );
+              }
+              else if( pattern == 3 )
+              {
+                curSample = orgSample;
+                if( x == width / 2 && y == height / 2 )
+                {
+                  orgSample = static_cast<Pel>( maxSample );
+                  curSample = 0;
+                }
+              }
+              org[y * width + x] = orgSample;
+              cur[y * width + x] = curSample;
+            }
+          }
+          DistParam params;
+          params.org      = CPelBuf( org.data(), width, width, height );
+          params.cur      = CPelBuf( cur.data(), width, width, height );
+          params.bitDepth = bitDepth;
+          params.subShift = 0;
+          const Distortion expected = reference( params );
+          const Distortion actual   = combined( params );
+          if( actual != expected )
+          {
+            std::fprintf( stderr, "HAD_2SAD %dx%d bd=%d pattern=%d: %llu vs %llu\n", width, height, bitDepth, pattern,
+                          static_cast<unsigned long long>( actual ), static_cast<unsigned long long>( expected ) );
+            return false;
+          }
+        }
+      }
     }
   }
   return true;
@@ -4630,6 +4964,8 @@ static bool test_RdCost()
   unsigned num_cases = NUM_CASES;
   bool passed = true;
   passed = check_bvBitsLineIBC( &ref, &opt, 10 * num_cases ) && passed;
+  passed = check_RasterFourSads( ref, opt ) && passed;
+  passed = check_HAD2SAD( ref, opt ) && passed;
   passed = check_acTileEnergies( &ref, &opt, 10 * num_cases ) && passed;
   passed = check_acEnergyGap( &ref, &opt, 10 * num_cases ) && passed;
   std::array<int, 8> widths = { 1, 2, 4, 8, 16, 32, 64, 128 };

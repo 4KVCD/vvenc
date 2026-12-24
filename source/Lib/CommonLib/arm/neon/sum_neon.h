@@ -66,6 +66,11 @@ static inline bool any_lane_set_u32x4( const uint32x4_t v )
 #endif
 }
 
+static inline bool any_lane_set_u8x16( const uint8x16_t v )
+{
+  return any_lane_set_u32x4( vreinterpretq_u32_u8( v ) );
+}
+
 static inline uint16x8_t vvenc_vabaq_s16( uint16x8_t acc, int16x8_t x, int16x8_t y )
 {
   return vreinterpretq_u16_s16( vabaq_s16( vreinterpretq_s16_u16( acc ), x, y ) );
@@ -291,6 +296,17 @@ static inline int64x2_t pairwise_add_s64x2( const int64x2_t a, const int64x2_t b
   int64x1_t lo = vadd_s64( vget_low_s64( a ), vget_high_s64( a ) );
   int64x1_t hi = vadd_s64( vget_low_s64( b ), vget_high_s64( b ) );
   return vcombine_s64( lo, hi );
+#endif
+}
+
+static inline uint16x8_t pairwise_max_u16x8( const uint16x8_t a, const uint16x8_t b )
+{
+#if REAL_TARGET_AARCH64
+  return vpmaxq_u16( a, b );
+#else
+  uint16x4_t lo = vpmax_u16( vget_low_u16( a ), vget_high_u16( a ) );
+  uint16x4_t hi = vpmax_u16( vget_low_u16( b ), vget_high_u16( b ) );
+  return vcombine_u16( lo, hi );
 #endif
 }
 

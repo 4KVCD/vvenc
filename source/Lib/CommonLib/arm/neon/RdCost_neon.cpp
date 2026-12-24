@@ -261,18 +261,9 @@ Distortion xCalcHAD16x16_fast_neon( const Pel* piOrg, const Pel* piCur, const pt
   return sad << 2;
 }
 
-Distortion xCalcHAD8x8_neon( const Pel* piOrg, const Pel* piCur, const ptrdiff_t iStrideOrg,
-                             const ptrdiff_t iStrideCur )
+static ALWAYS_INLINE Distortion calcHAD8x8FromDiff_neon( int16x8_t* m2 )
 {
-  int16x8_t m1[8], m2[8];
-  int32x4_t m3[8];
-  for( int i = 0; i < 8; i++ )
-  {
-    const int16x8_t org = vld1q_s16( piOrg + iStrideOrg * i );
-    const int16x8_t cur = vld1q_s16( piCur + iStrideCur * i );
-    m2[i] = vsubq_s16( org, cur ); // 12-bit
-  }
-
+  int16x8_t m1[8];
   // Vertical Hadamard.
   m1[0] = vaddq_s16( m2[0], m2[4] );
   m1[1] = vaddq_s16( m2[1], m2[5] );
@@ -303,17 +294,23 @@ Distortion xCalcHAD8x8_neon( const Pel* piOrg, const Pel* piCur, const ptrdiff_t
 
   const uint32_t absDC = std::abs( horizontal_add_long_s16x8( m1[0] ) );
 
-  // Partial transpose to do the first horizontal step.
-  m2[0] = vtrnq_s16( m1[0], m1[1] ).val[0];
-  m2[1] = vtrnq_s16( m1[0], m1[1] ).val[1];
-  m2[2] = vtrnq_s16( m1[2], m1[3] ).val[0];
-  m2[3] = vtrnq_s16( m1[2], m1[3] ).val[1];
-  m2[4] = vtrnq_s16( m1[4], m1[5] ).val[0];
-  m2[5] = vtrnq_s16( m1[4], m1[5] ).val[1];
-  m2[6] = vtrnq_s16( m1[6], m1[7] ).val[0];
-  m2[7] = vtrnq_s16( m1[6], m1[7] ).val[1];
+  // Keep each vertical result's columns together within its half of the vector so the final butterfly
+  // pairs land in adjacent lanes for pairwise_max_u16x8.
+  const int16x8x2_t u0 = vuzpq_s16( m1[0], m1[1] );
+  const int16x8x2_t u1 = vuzpq_s16( m1[2], m1[3] );
+  const int16x8x2_t u2 = vuzpq_s16( m1[4], m1[5] );
+  const int16x8x2_t u3 = vuzpq_s16( m1[6], m1[7] );
+  m2[0] = u0.val[0];
+  m2[1] = u0.val[1];
+  m2[2] = u1.val[0];
+  m2[3] = u1.val[1];
+  m2[4] = u2.val[0];
+  m2[5] = u2.val[1];
+  m2[6] = u3.val[0];
+  m2[7] = u3.val[1];
 
   // First horizontal butterfly.
+  int32x4_t m3[8];
   m3[0] = vreinterpretq_s32_s16( vaddq_s16( m2[0], m2[1] ) );
   m3[1] = vreinterpretq_s32_s16( vsubq_s16( m2[0], m2[1] ) );
   m3[2] = vreinterpretq_s32_s16( vaddq_s16( m2[2], m2[3] ) );
@@ -323,14 +320,19 @@ Distortion xCalcHAD8x8_neon( const Pel* piOrg, const Pel* piCur, const ptrdiff_t
   m3[6] = vreinterpretq_s32_s16( vaddq_s16( m2[6], m2[7] ) );
   m3[7] = vreinterpretq_s32_s16( vsubq_s16( m2[6], m2[7] ) ); // 16-bit
 
-  m1[0] = vreinterpretq_s16_s32( vzipq_s32( m3[0], m3[1] ).val[0] );
-  m1[1] = vreinterpretq_s16_s32( vzipq_s32( m3[0], m3[1] ).val[1] );
-  m1[2] = vreinterpretq_s16_s32( vzipq_s32( m3[2], m3[3] ).val[0] );
-  m1[3] = vreinterpretq_s16_s32( vzipq_s32( m3[2], m3[3] ).val[1] );
-  m1[4] = vreinterpretq_s16_s32( vzipq_s32( m3[4], m3[5] ).val[0] );
-  m1[5] = vreinterpretq_s16_s32( vzipq_s32( m3[4], m3[5] ).val[1] );
-  m1[6] = vreinterpretq_s16_s32( vzipq_s32( m3[6], m3[7] ).val[0] );
-  m1[7] = vreinterpretq_s16_s32( vzipq_s32( m3[6], m3[7] ).val[1] );
+  // The next butterfly combines matching column pairs across the two vectors.
+  const int32x4x2_t h0 = vuzpq_s32( m3[0], m3[1] );
+  const int32x4x2_t h1 = vuzpq_s32( m3[2], m3[3] );
+  const int32x4x2_t h2 = vuzpq_s32( m3[4], m3[5] );
+  const int32x4x2_t h3 = vuzpq_s32( m3[6], m3[7] );
+  m1[0] = vreinterpretq_s16_s32( h0.val[0] );
+  m1[1] = vreinterpretq_s16_s32( h0.val[1] );
+  m1[2] = vreinterpretq_s16_s32( h1.val[0] );
+  m1[3] = vreinterpretq_s16_s32( h1.val[1] );
+  m1[4] = vreinterpretq_s16_s32( h2.val[0] );
+  m1[5] = vreinterpretq_s16_s32( h2.val[1] );
+  m1[6] = vreinterpretq_s16_s32( h3.val[0] );
+  m1[7] = vreinterpretq_s16_s32( h3.val[1] );
 
   // Second horizontal butterfly. Its results need 17 bits, but only their absolute values are used, and these fit in
   // 16 unsigned bits: vabdq_s16 returns |x - y| exactly when read as unsigned, and |x + y| as |x - (-y)|.
@@ -343,20 +345,11 @@ Distortion xCalcHAD8x8_neon( const Pel* piOrg, const Pel* piCur, const ptrdiff_t
   m2[6] = vabdq_s16( m1[6], vnegq_s16( m1[7] ) );
   m2[7] = vabdq_s16( m1[6], m1[7] ); // 16-bit unsigned
 
-  const uint16x8_t r0 = vreinterpretq_u16_s16( vvenc_vtrnq_s64_to_s16( m2[0], m2[1] ).val[0] );
-  const uint16x8_t r1 = vreinterpretq_u16_s16( vvenc_vtrnq_s64_to_s16( m2[0], m2[1] ).val[1] );
-  const uint16x8_t r2 = vreinterpretq_u16_s16( vvenc_vtrnq_s64_to_s16( m2[2], m2[3] ).val[0] );
-  const uint16x8_t r3 = vreinterpretq_u16_s16( vvenc_vtrnq_s64_to_s16( m2[2], m2[3] ).val[1] );
-  const uint16x8_t r4 = vreinterpretq_u16_s16( vvenc_vtrnq_s64_to_s16( m2[4], m2[5] ).val[0] );
-  const uint16x8_t r5 = vreinterpretq_u16_s16( vvenc_vtrnq_s64_to_s16( m2[4], m2[5] ).val[1] );
-  const uint16x8_t r6 = vreinterpretq_u16_s16( vvenc_vtrnq_s64_to_s16( m2[6], m2[7] ).val[0] );
-  const uint16x8_t r7 = vreinterpretq_u16_s16( vvenc_vtrnq_s64_to_s16( m2[6], m2[7] ).val[1] );
-
   // The last butterfly uses |x+y|+|x-y| = 2*max(|x|,|y|); we delay the "*2".
-  const uint16x8_t max0 = vmaxq_u16( r0, r1 );
-  const uint16x8_t max1 = vmaxq_u16( r2, r3 );
-  const uint16x8_t max2 = vmaxq_u16( r4, r5 );
-  const uint16x8_t max3 = vmaxq_u16( r6, r7 );
+  const uint16x8_t max0 = pairwise_max_u16x8( vreinterpretq_u16_s16( m2[0] ), vreinterpretq_u16_s16( m2[1] ) );
+  const uint16x8_t max1 = pairwise_max_u16x8( vreinterpretq_u16_s16( m2[2] ), vreinterpretq_u16_s16( m2[3] ) );
+  const uint16x8_t max2 = pairwise_max_u16x8( vreinterpretq_u16_s16( m2[4] ), vreinterpretq_u16_s16( m2[5] ) );
+  const uint16x8_t max3 = pairwise_max_u16x8( vreinterpretq_u16_s16( m2[6] ), vreinterpretq_u16_s16( m2[7] ) );
 
   const uint32x4_t sum = horizontal_add_long_4d_u16x8( max0, max1, max2, max3 );
 
@@ -367,6 +360,45 @@ Distortion xCalcHAD8x8_neon( const Pel* piOrg, const Pel* piCur, const ptrdiff_t
   sad = ( sad + 2 ) >> 2;
 
   return sad;
+}
+
+Distortion xCalcHAD8x8_neon( const Pel* piOrg, const Pel* piCur, const ptrdiff_t iStrideOrg,
+                             const ptrdiff_t iStrideCur )
+{
+  int16x8_t diff[8];
+  for( int row = 0; row < 8; ++row )
+  {
+    const int16x8_t original = vld1q_s16( piOrg + row * iStrideOrg );
+    const int16x8_t current  = vld1q_s16( piCur + row * iStrideCur );
+    diff[row] = vsubq_s16( original, current );
+  }
+  return calcHAD8x8FromDiff_neon( diff );
+}
+
+template<int width>
+static inline Distortion calcSquareHADPaired_neon( const Pel* org, const Pel* cur, ptrdiff_t orgStride,
+                                                   ptrdiff_t curStride )
+{
+  Distortion sum = 0;
+  for( int y = 0; y < width; y += 8 )
+  {
+    for( int x = 0; x < width; x += 16 )
+    {
+      int16x8_t left[8];
+      int16x8_t right[8];
+      for( int row = 0; row < 8; ++row )
+      {
+        const Pel* orgRow = org + ( y + row ) * orgStride + x;
+        const Pel* curRow = cur + ( y + row ) * curStride + x;
+        left[row]  = vsubq_s16( vld1q_s16( orgRow ), vld1q_s16( curRow ) );
+        right[row] = vsubq_s16( vld1q_s16( orgRow + 8 ), vld1q_s16( curRow + 8 ) );
+      }
+      // Each 8x8 tile keeps its own DC scaling and final rounding.
+      sum += calcHAD8x8FromDiff_neon( left );
+      sum += calcHAD8x8FromDiff_neon( right );
+    }
+  }
+  return sum;
 }
 
 Distortion xCalcHAD16x8_neon( const Pel* piOrg, const Pel* piCur, const ptrdiff_t iStrideOrg,
@@ -982,6 +1014,10 @@ Distortion xGetHADs_neon( const DistParam& rcDtParam )
   }
   else if( ( ( iCols % 8 ) == 0 ) && ( iRows == iCols ) )
   {
+    if( width == 32 || width == 64 )
+    {
+      return calcSquareHADPaired_neon<width>( piOrg, piCur, iStrideOrg, iStrideCur );
+    }
     do
     {
       for( int x = 0; x < iCols; x += 8 )
@@ -1450,8 +1486,47 @@ static inline Distortion xGetSAD_generic_neon( const DistParam& rcDtParam, const
   return uiSum >> DISTORTION_PRECISION_ADJUSTMENT( rcDtParam.bitDepth );
 }
 
+// Keep the fused tile loop out of the fallback function used by rectangular blocks.
+static NO_INLINE Distortion calcSquareHAD2SADs_neon( const DistParam& params, int width )
+{
+  const Pel* org = params.org.buf;
+  const Pel* cur = params.cur.buf;
+  const ptrdiff_t orgStride = params.org.stride;
+  const ptrdiff_t curStride = params.cur.stride;
+  Distortion had = 0;
+  uint32x4_t sadSum = vdupq_n_u32( 0 );
+  for( int y = 0; y < width; y += 8 )
+  {
+    for( int x = 0; x < width; x += 8 )
+    {
+      int16x8_t diff[8];
+      for( int row = 0; row < 8; ++row )
+      {
+        const int16x8_t original = vld1q_s16( org + row * orgStride + x );
+        const int16x8_t current  = vld1q_s16( cur + row * curStride + x );
+        const int16x8_t residual = vsubq_s16( original, current );
+        diff[row] = residual;
+        sadSum    = vpadalq_u16( sadSum, vreinterpretq_u16_s16( vabsq_s16( residual ) ) );
+      }
+      had += calcHAD8x8FromDiff_neon( diff );
+    }
+    org += 8 * orgStride;
+    cur += 8 * curStride;
+  }
+  const Distortion sad = horizontal_add_u32x4( sadSum ) >> DISTORTION_PRECISION_ADJUSTMENT( params.bitDepth );
+  return std::min( had, 2 * sad );
+}
+
 Distortion xGetHAD2SADs_neon( const DistParam& rcDtParam )
 {
+  const unsigned width = rcDtParam.org.width;
+  if( width == rcDtParam.org.height && width >= 8 && width <= MAX_CU_SIZE && ( width & ( width - 1 ) ) == 0 &&
+      rcDtParam.bitDepth >= 8 && rcDtParam.bitDepth <= 10 && rcDtParam.subShift == 0 && !rcDtParam.applyWeight &&
+      rcDtParam.maximumDistortionForEarlyExit == MAX_DISTORTION )
+  {
+    return calcSquareHAD2SADs_neon( rcDtParam, width );
+  }
+
   Distortion distHad = xGetHADs_generic_neon<false>( rcDtParam );
   Distortion distSad = xGetSAD_generic_neon( rcDtParam, rcDtParam.org.width );
 
@@ -1680,6 +1755,82 @@ static void xGetFourSads_neon( const DistParam& rcDtParam, const Pel* const* ref
   widenFourSads_neon( sumEven16, sum32 );
   widenFourSads_neon( sumOdd16, sum32 );
   xStoreFourSads_neon( sum32, rcDtParam, sads );
+}
+
+template<int Width>
+static void xGetFourSadsH8_neon( const DistParam& param, const Pel* firstRef, Distortion* sads )
+{
+  static_assert( Width == 16 || Width == 32, "Supported SAD widths are 16 and 32" );
+  // Bi-prediction differences can be 2046. Each 16-bit lane adds at most 16 * 2 of them.
+  uint16x8_t sum_lo0 = vdupq_n_u16( 0 );
+  uint16x8_t sum_lo1 = vdupq_n_u16( 0 );
+  uint16x8_t sum_lo2 = vdupq_n_u16( 0 );
+  uint16x8_t sum_lo3 = vdupq_n_u16( 0 );
+  uint16x8_t sum_hi0 = vdupq_n_u16( 0 );
+  uint16x8_t sum_hi1 = vdupq_n_u16( 0 );
+  uint16x8_t sum_hi2 = vdupq_n_u16( 0 );
+  uint16x8_t sum_hi3 = vdupq_n_u16( 0 );
+
+  for( int y = 0; y < Width; y += 2 )
+  {
+    const Pel* org = param.org.buf + y * param.org.stride;
+    const Pel* ref = firstRef + y * param.cur.stride;
+    const int16x8_t ref0 = vld1q_s16( ref );
+    const int16x8_t ref1 = vld1q_s16( ref + 8 );
+    const int16x8_t ref2 = vld1q_s16( ref + 16 );
+    const int16x8_t ref3 = vld1q_s16( ref + 24 );
+    const int16x8_t org0 = vld1q_s16( org );
+    sum_lo0 = vvenc_vabaq_s16( sum_lo0, org0, ref0 );
+    sum_lo1 = vvenc_vabaq_s16( sum_lo1, org0, ref1 );
+    sum_lo2 = vvenc_vabaq_s16( sum_lo2, org0, ref2 );
+    sum_lo3 = vvenc_vabaq_s16( sum_lo3, org0, ref3 );
+    const int16x8_t ref4 = vld1q_s16( ref + 32 );
+    const int16x8_t org1 = vld1q_s16( org + 8 );
+    sum_lo0 = vvenc_vabaq_s16( sum_lo0, org1, ref1 );
+    sum_lo1 = vvenc_vabaq_s16( sum_lo1, org1, ref2 );
+    sum_lo2 = vvenc_vabaq_s16( sum_lo2, org1, ref3 );
+    sum_lo3 = vvenc_vabaq_s16( sum_lo3, org1, ref4 );
+
+    if( Width == 32 )
+    {
+      const int16x8_t ref5 = vld1q_s16( ref + 40 );
+      const int16x8_t org2 = vld1q_s16( org + 16 );
+      sum_hi0 = vvenc_vabaq_s16( sum_hi0, org2, ref2 );
+      sum_hi1 = vvenc_vabaq_s16( sum_hi1, org2, ref3 );
+      sum_hi2 = vvenc_vabaq_s16( sum_hi2, org2, ref4 );
+      sum_hi3 = vvenc_vabaq_s16( sum_hi3, org2, ref5 );
+      const int16x8_t ref6 = vld1q_s16( ref + 48 );
+      const int16x8_t org3 = vld1q_s16( org + 24 );
+      sum_hi0 = vvenc_vabaq_s16( sum_hi0, org3, ref3 );
+      sum_hi1 = vvenc_vabaq_s16( sum_hi1, org3, ref4 );
+      sum_hi2 = vvenc_vabaq_s16( sum_hi2, org3, ref5 );
+      sum_hi3 = vvenc_vabaq_s16( sum_hi3, org3, ref6 );
+    }
+  }
+
+  const uint32x4_t total = Width == 32
+    ? horizontal_add_4d_u32x4( vpadalq_u16( vpaddlq_u16( sum_lo0 ), sum_hi0 ),
+                               vpadalq_u16( vpaddlq_u16( sum_lo1 ), sum_hi1 ),
+                               vpadalq_u16( vpaddlq_u16( sum_lo2 ), sum_hi2 ),
+                               vpadalq_u16( vpaddlq_u16( sum_lo3 ), sum_hi3 ) )
+    : horizontal_add_long_4d_u16x8( sum_lo0, sum_lo1, sum_lo2, sum_lo3 );
+
+  vst1q_u64( sads + 0, vshll_n_u32( vget_low_u32( total ),  1 - DISTORTION_PRECISION_ADJUSTMENT( 10 ) ) );
+  vst1q_u64( sads + 2, vshll_n_u32( vget_high_u32( total ), 1 - DISTORTION_PRECISION_ADJUSTMENT( 10 ) ) );
+}
+
+template<int Width>
+static void xGetFourSadsDispatch_neon( const DistParam& param, const Pel* const* refs, Distortion* sads )
+{
+  if( refs[1] == refs[0] + 8 && refs[2] == refs[1] + 8 && refs[3] == refs[2] + 8 &&
+      param.org.height == Width && param.subShift == 1 && param.bitDepth == 10 )
+  {
+    xGetFourSadsH8_neon<Width>( param, refs[0], sads );
+  }
+  else
+  {
+    xGetFourSads_neon<Width>( param, refs, sads );
+  }
 }
 
 static inline void calcWeightedMSE8( int16x8_t org, int16x8_t curr, int32x4_t fixedPTweight0, int32x4_t fixedPTweight1,
@@ -2427,8 +2578,8 @@ void RdCost::_initRdCostARM<NEON>()
   m_afpDistortFunc[0][DF_SAD128] = xGetSAD_NxN_neon<128>;
 
   m_afpSadFourPositions[3] = xGetFourSads8_neon;
-  m_afpSadFourPositions[4] = xGetFourSads_neon<16>;
-  m_afpSadFourPositions[5] = xGetFourSads_neon<32>;
+  m_afpSadFourPositions[4] = xGetFourSadsDispatch_neon<16>;
+  m_afpSadFourPositions[5] = xGetFourSadsDispatch_neon<32>;
   m_afpSadFourPositions[6] = xGetFourSads_neon<64>;
   m_afpSadFourPositions[7] = xGetFourSads_neon<128>;
 
